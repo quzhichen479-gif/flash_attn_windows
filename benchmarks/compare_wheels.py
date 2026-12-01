@@ -1,6 +1,7 @@
 """Compare two local FlashAttention wheels in alternating, synchronized GPU trials."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,7 @@ def worker(package, yolov13):
             graphs[graph_name] = (graph, captured)
             cases[graph_name] = (graph.replay, 4)
     boxes = None
+    model_input = None
     if yolov13:
         sys.path.insert(0, str(yolov13))
         import cv2
@@ -73,6 +75,9 @@ def worker(package, yolov13):
         weights = yolov13 / "yolov13n.pt"
         if image is None or not weights.is_file():
             raise FileNotFoundError("Expected the local bus.jpg and yolov13n.pt in the YOLOv13 checkout.")
+        model_input = dict(weights_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
+                           image_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
+                           imgsz=640, half=True, rect=False, batch=1)
         model = YOLO(str(weights), task="detect")
 
         def predict():
@@ -85,7 +90,9 @@ def worker(package, yolov13):
         print("RESULT " + json.dumps(value, allow_nan=False), flush=True)
 
     send(dict(version=version("flash-attn"), gpu=torch.cuda.get_device_name(device),
-              torch=str(torch.__version__), cases={k: n for k, (_, n) in cases.items()}, boxes=boxes))
+              capability=torch.cuda.get_device_capability(device), cuda=torch.version.cuda,
+              python=sys.version.split()[0], torch=str(torch.__version__), model_input=model_input,
+              cases={k: n for k, (_, n) in cases.items()}, boxes=boxes))
     for line in sys.stdin:
         name = line.strip()
         if name == "quit":
@@ -139,13 +146,20 @@ def compare(args):
                 processes[label] = proc
                 metadata[label] = read_result(proc)
             old, new = metadata.values()
-            if any(old[key] != new[key] for key in ("gpu", "torch", "cases")):
+            if any(old[key] != new[key] for key in ("gpu", "capability", "cuda", "python", "torch", "model_input", "cases")):
                 raise RuntimeError("The worker configurations differ.")
             if source:
-                # Compare native-predict outputs on the same image before timing.
                 import torch
+                from torchvision.ops import box_iou
+
                 a, b = (torch.tensor(m["boxes"]) for m in (old, new))
-                torch.testing.assert_close(a[:, 5], b[:, 5], rtol=0, atol=0)
+                if a.shape != b.shape or not a.numel():
+                    raise RuntimeError("The reference image must produce matching, nonempty detection counts.")
+                overlaps = box_iou(a[:, :4], b[:, :4]).masked_fill(a[:, 5, None] != b[:, 5], -1)
+                scores, order = overlaps.max(1)
+                if (scores < 0.95).any() or order.unique().numel() != len(a):
+                    raise RuntimeError("Could not match detections by class and IoU.")
+                b = b[order]
                 torch.testing.assert_close(a[:, :4], b[:, :4], rtol=0, atol=1)
                 torch.testing.assert_close(a[:, 4], b[:, 4], rtol=0, atol=0.005)
             for i in range(args.rounds + 1):

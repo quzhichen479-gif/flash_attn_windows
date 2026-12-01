@@ -192,6 +192,18 @@ def test_flavor_dispatch():
         close(flash_attn_func(x, x, x), reference(x, x, x))
 
 
+@pytest.mark.parametrize("dim", [32] if "yolo32" in version("flash-attn") else [32, 64, 96, 128, 160, 192, 256])
+def test_backward_workspace_dispatch(dim):
+    q, k, v = [torch.randn(2, 37, 2, dim, device="cuda", dtype=torch.float16, requires_grad=True) for _ in range(3)]
+    out = flash_attn_func(q, k, v, deterministic=True)
+    expected = reference(q, k, v)
+    grad = torch.randn_like(out)
+    actual = torch.autograd.grad(out, (q, k, v), grad)
+    wanted = torch.autograd.grad(expected, (q, k, v), grad.float())
+    for a, b in zip(actual, wanted):
+        close(a, b)
+
+
 def test_padding_gradients_and_empty_masks():
     x = torch.randn(4, 5, requires_grad=True)
     rows = torch.tensor([1, 1, 3])
