@@ -1,0 +1,1147 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b878dff2f 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -8,7 +8,6 @@
+ #include <c10/cuda/CUDAGuard.h>
+ #include <c10/cuda/CUDAStream.h>
+ #include <ATen/cuda/CUDAGeneratorImpl.h>  // For at::Generator and at::PhiloxCudaState
+-#include "philox_unpack.cuh"  // For at::cuda::philox::unpack
+ 
+ #include <cutlass/numeric_types.h>
+ 
+@@ -16,7 +15,7 @@
+ #include "flash.h"
+ #include "static_switch.h"
+ 
+-#define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
++#define CHECK_DEVICE(x) TORCH_CHECK((x).device() == input_device, #x " must be on the same CUDA device as q")
+ #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
+ #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
+ 
+@@ -33,10 +32,10 @@ void set_params_fprop(Flash_fwd_params &params,
+                       const size_t d,
+                       const size_t d_rounded,
+                       // device pointers
+-                      const at::Tensor q,
+-                      const at::Tensor k,
+-                      const at::Tensor v,
+-                      at::Tensor out,
++                      const at::Tensor& q,
++                      const at::Tensor& k,
++                      const at::Tensor& v,
++                      const at::Tensor& out,
+                       void *cu_seqlens_q_d,
+                       void *cu_seqlens_k_d,
+                       void *seqused_k,
+@@ -120,6 +119,7 @@ void set_params_fprop(Flash_fwd_params &params,
+ 
+     // Set this to probability of keeping an element to simplify things.
+     params.p_dropout = 1.f - p_dropout;
++    TORCH_CHECK(p_dropout >= 0.f && p_dropout < 1.f, "dropout_p must be in [0, 1)");
+     // Convert p from float to int so we don't have to convert the random uint to float to compare.
+     // [Minor] We want to round down since when we do the comparison we use <= instead of <
+     // params.p_dropout_in_uint = uint32_t(std::floor(params.p_dropout * 4294967295.0));
+@@ -127,7 +127,6 @@ void set_params_fprop(Flash_fwd_params &params,
+     params.p_dropout_in_uint8_t = uint8_t(std::floor(params.p_dropout * 255.0));
+     params.rp_dropout = 1.f / params.p_dropout;
+     params.scale_softmax_rp_dropout = params.rp_dropout * params.scale_softmax;
+-    TORCH_CHECK(p_dropout < 1.f);
+     #ifdef FLASHATTENTION_DISABLE_DROPOUT
+         TORCH_CHECK(p_dropout == 0.0f, "This flash attention build does not support dropout.");
+     #endif
+@@ -288,6 +287,10 @@ inline int num_splits_heuristic(int batch_nheads_mblocks, int num_SMs, int num_n
+     return 1;
+ }
+ 
++static bool prefer_single_pass(int seqlen_q, int seqlen_k) {
++    return seqlen_q > 64 && seqlen_k < 1024;
++}
++
+ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params, const int batch_size,
+     const int num_heads, const int head_size, const int max_seqlen_k, const int max_seqlen_q,
+     const int head_size_rounded, const float p_dropout,
+@@ -306,7 +309,7 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+             const bool is_kvcache_path = params.knew_ptr != nullptr || params.block_table != nullptr || params.cache_batch_idx != nullptr;
+             // Avoid expensive 2-pass Split-KV (FP32 workspace + combine kernel) on medium self-attention
+             // shapes like seqlen_q=400, seqlen_k=400 where single-pass 64x64 is significantly faster.
+-            if (!is_kvcache_path && max_seqlen_q > 64 && max_seqlen_k < 1024) {
++            if (!is_kvcache_path && prefer_single_pass(max_seqlen_q, max_seqlen_k)) {
+                 params.num_splits = 1;
+             } else {
+                 // We multiply number of SMs by 2 to hard-code the fact that we're using 128 threads per block.
+@@ -325,7 +328,7 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+     return std::make_tuple(softmax_lse_accum, out_accum);
+ }
+ 
+-void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi_slopes_, int batch_size, int num_heads){
++void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi_slopes_, int batch_size, int num_heads, c10::Device input_device) {
+ #ifdef FLASHATTENTION_DISABLE_ALIBI
+     TORCH_CHECK(!alibi_slopes_.has_value(), "This flash attention build does not support alibi.");
+     params.alibi_slopes_ptr = nullptr;
+@@ -360,9 +363,11 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+         c10::optional<at::Generator> gen_) {
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+-    at::cuda::CUDAGuard device_guard{q.device()};
++    TORCH_CHECK(q.is_cuda(), "q must be on CUDA");
++    const auto input_device = q.device();
++    at::cuda::CUDAGuard device_guard{input_device};
+ 
+-    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    auto [cc_major, cc_minor] = get_compute_capability(input_device.index());
+     bool is_sm8x_min = cc_major >= 8;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+@@ -378,6 +383,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     TORCH_CHECK(k.numel() == 0 || k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+     TORCH_CHECK(v.numel() == 0 || v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+ 
++    TORCH_CHECK(q.dim() == 4, "q must be 4D");
+     const auto sizes = q.sizes();
+ 
+     const int batch_size = sizes[0];
+@@ -387,9 +393,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     const int seqlen_k = k.size(1);
+     const int num_heads_k = k.size(2);
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+-    TORCH_CHECK(head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
++    TORCH_CHECK(head_size > 0 && head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
+     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+ 
+     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+ 
+@@ -471,12 +477,12 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     if (seqlen_q > 0 && seqlen_k > 0) {
+         std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+             params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
+-            head_size_rounded, p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
++            head_size_rounded, p_dropout, /*num_splits*/ 0, get_num_sm(input_device.index()), opts);
+     }
+ 
+     at::Tensor rng_state;
+     if (p_dropout > 0.0f) {
+-        int64_t counter_offset = params.b * params.h * 32;
++        int64_t counter_offset = int64_t(params.b) * params.h * 32;
+         rng_state = torch::empty({2}, opts.dtype(at::kLong));
+         // Forward kernel will populate memory with the seed and offset.
+         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+@@ -490,12 +496,12 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+         params.rng_state = nullptr;
+     }
+ 
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+     if (seqlen_q == 0) {
+         // Nothing to compute; return empty output/lse without launching a 0-block grid.
+     } else if (seqlen_k > 0) {
+-        auto stream = at::cuda::getCurrentCUDAStream().stream();
++        auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
+         run_mha_fwd(params, stream);
+     } else {
+         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+@@ -511,6 +517,10 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     return {out, softmax_lse, p, rng_state};
+ }
+ 
++#ifdef FLASHATTENTION_ENABLE_HDIM_32
++bool try_sm120_vision_fwd(const Flash_fwd_params& params, cudaStream_t stream);
++#endif
++
+ // Fast inference-only forward path: skips softmax_lse, p, and rng_state allocations/writes,
+ // handles contiguous last dim & head_dim padding inline, and returns out directly.
+ at::Tensor
+@@ -524,8 +534,10 @@ mha_fwd_inference(const at::Tensor &q_in,
+                   int window_size_right,
+                   const float softcap) {
+ 
+-    at::cuda::CUDAGuard device_guard{q_in.device()};
+-    const int dev_idx = q_in.device().has_index() ? static_cast<int>(q_in.device().index()) : get_current_device();
++    TORCH_CHECK(q_in.is_cuda(), "q must be on CUDA");
++    const auto input_device = q_in.device();
++    at::cuda::CUDAGuard device_guard{input_device};
++    const int dev_idx = input_device.index();
+     const auto& dev_info = get_device_info(dev_idx);
+     TORCH_CHECK(dev_info.cc_major >= 8, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+@@ -536,38 +548,32 @@ mha_fwd_inference(const at::Tensor &q_in,
+     TORCH_CHECK(v_in.dtype() == q_dtype, "query and value must have the same dtype");
+     CHECK_DEVICE(q_in); CHECK_DEVICE(k_in); CHECK_DEVICE(v_in);
+ 
+-    at::Tensor q = (q_in.numel() == 0 || q_in.stride(-1) == 1) ? q_in : q_in.contiguous();
+-    at::Tensor k = (k_in.numel() == 0 || k_in.stride(-1) == 1) ? k_in : k_in.contiguous();
+-    at::Tensor v = (v_in.numel() == 0 || v_in.stride(-1) == 1) ? v_in : v_in.contiguous();
+-
+-    const auto sizes = q.sizes();
+-    TORCH_CHECK(sizes.size() == 4, "q must be a 4D tensor (batch, seqlen, nheads, headdim)");
+-    const int batch_size = sizes[0];
+-    int seqlen_q = sizes[1];
+-    int num_heads = sizes[2];
+-    const int head_size_og = sizes[3];
+-    const int seqlen_k = k.size(1);
+-    const int num_heads_k = k.size(2);
++    TORCH_CHECK(q_in.dim() == 4 && k_in.dim() == 4 && v_in.dim() == 4,
++                "q, k and v must be 4D (batch, sequence, heads, head_dim)");
++    const int batch_size = q_in.size(0);
++    int seqlen_q = q_in.size(1);
++    int num_heads = q_in.size(2);
++    const int head_size_og = q_in.size(3);
++    const int seqlen_k = k_in.size(1);
++    const int num_heads_k = k_in.size(2);
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+-    TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+-    CHECK_SHAPE(k, batch_size, seqlen_k, num_heads_k, head_size_og);
+-    CHECK_SHAPE(v, batch_size, seqlen_k, num_heads_k, head_size_og);
+-
+-    if (seqlen_q == 0) {
+-        return torch::empty_like(q);
+-    }
+-    if (seqlen_k == 0) {
+-        return torch::zeros_like(q);
+-    }
+-
+-    const bool need_pad = (head_size_og % 8 != 0);
+-    if (need_pad) {
+-        const int pad_size = 8 - (head_size_og % 8);
+-        q = torch::nn::functional::pad(q, torch::nn::functional::PadFuncOptions({0, pad_size}));
+-        k = torch::nn::functional::pad(k, torch::nn::functional::PadFuncOptions({0, pad_size}));
+-        v = torch::nn::functional::pad(v, torch::nn::functional::PadFuncOptions({0, pad_size}));
+-    }
++    TORCH_CHECK(head_size_og > 0 && head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    CHECK_SHAPE(k_in, batch_size, seqlen_k, num_heads_k, head_size_og);
++    CHECK_SHAPE(v_in, batch_size, seqlen_k, num_heads_k, head_size_og);
++
++    if (seqlen_q == 0) { return at::empty_like(q_in); }
++    if (seqlen_k == 0) { return at::zeros_like(q_in); }
++
++    const int pad_size = (8 - head_size_og % 8) % 8;
++    auto prepare = [pad_size](const at::Tensor& input) {
++        // Padding can materialize a strided input directly in the required layout.
++        auto tensor = pad_size ? at::constant_pad_nd(input, {0, pad_size}, 0) : input;
++        return tensor.stride(-1) == 1 ? tensor : tensor.contiguous();
++    };
++    auto q = prepare(q_in);
++    auto k = prepare(k_in);
++    auto v = prepare(v_in);
+     const int head_size = q.size(3);
+ 
+     if (window_size_left >= seqlen_k) { window_size_left = -1; }
+@@ -610,30 +616,54 @@ mha_fwd_inference(const at::Tensor &q_in,
+                      softmax_scale,
+                      window_size_left,
+                      window_size_right,
+-                     softcap,
+-                     seqlenq_ngroups_swapped);
++                     softcap);
+ 
+     at::Tensor softmax_lse_accum, out_accum;
+-    std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+-        params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
+-        head_size_rounded, /*p_dropout=*/0.0f, /*num_splits=*/0, dev_info.num_sm, q.options());
++    if (prefer_single_pass(seqlen_q, seqlen_k)) {
++        params.num_splits = 1;
++    } else {
++        std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
++            params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
++            head_size_rounded, 0.0f, 0, dev_info.num_sm, q.options());
++    }
+ 
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+-    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    auto stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
++#ifdef FLASHATTENTION_ENABLE_HDIM_32
++    if (dev_info.cc_major == 12 && dev_info.cc_minor == 0 && head_size_og == 32 && !params.is_bf16 &&
++        !alibi_slopes_.has_value() && softcap == 0.f && window_size_left < 0 && window_size_right < 0 &&
++        !seqlenq_ngroups_swapped && try_sm120_vision_fwd(params, stream)) {
++        return out;
++    }
++#endif
+     run_mha_fwd(params, stream);
+ 
+     if (seqlenq_ngroups_swapped) {
+         out = out.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
+     }
+-    if (need_pad) {
+-        out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
++    if (pad_size) {
++        out = out.narrow(-1, 0, head_size_og);
+     }
+     return out;
+ }
+ 
+-std::vector<at::Tensor>
+-mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
++static at::Tensor mha_fwd_qkvpacked_inference(const at::Tensor& qkv, c10::optional<at::Tensor> alibi,
++                                              float scale, bool causal, int left, int right, float softcap) {
++    TORCH_CHECK(qkv.dim() == 5 && qkv.size(2) == 3, "Expected qkv with shape (B, S, 3, H, D)");
++    return mha_fwd_inference(qkv.select(2, 0), qkv.select(2, 1), qkv.select(2, 2),
++                             alibi, scale, causal, left, right, softcap);
++}
++
++static at::Tensor mha_fwd_kvpacked_inference(const at::Tensor& q, const at::Tensor& kv,
++                                             c10::optional<at::Tensor> alibi, float scale, bool causal,
++                                             int left, int right, float softcap) {
++    TORCH_CHECK(kv.dim() == 5 && kv.size(2) == 2, "Expected kv with shape (B, S, 2, H, D)");
++    return mha_fwd_inference(q, kv.select(2, 0), kv.select(2, 1), alibi, scale, causal, left, right, softcap);
++}
++
++template<bool OutputOnly>
++auto mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
+                const at::Tensor &k,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
+                const at::Tensor &v,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
+                c10::optional<at::Tensor> &out_, // total_q x num_heads x head_size, total_k := \sum_{i=0}^{b} s_i
+@@ -655,10 +685,15 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+                const bool return_softmax,
+                c10::optional<at::Generator> gen_) {
+ 
++    if constexpr (OutputOnly) {
++        TORCH_CHECK(p_dropout == 0.0f && !return_softmax, "Output-only inference requires dropout_p=0 and no attention probabilities");
++    }
+     // Otherwise the kernel will be launched from cuda:0 device
+-    at::cuda::CUDAGuard device_guard{q.device()};
++    TORCH_CHECK(q.is_cuda(), "q must be on CUDA");
++    const auto input_device = q.device();
++    at::cuda::CUDAGuard device_guard{input_device};
+ 
+-    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    auto [cc_major, cc_minor] = get_compute_capability(input_device.index());
+     bool is_sm8x_min = cc_major >= 8;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+@@ -689,6 +724,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     CHECK_CONTIGUOUS(cu_seqlens_q);
+     CHECK_CONTIGUOUS(cu_seqlens_k);
+ 
++    TORCH_CHECK(q.dim() == 3, "q must be 3D");
+     const auto sizes = q.sizes();
+ 
+     const int batch_size = cu_seqlens_q.numel() - 1;
+@@ -710,7 +746,9 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+ 
+     // Faster to transpose q from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d) in this case
+     // H/t Daniel Haziza
+-    const int seqlenq_ngroups_swapped = max_seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size % 8 == 0 && !alibi_slopes_.has_value();
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0,
++                "Number of heads in key/value must divide number of heads in query");
++    const int seqlenq_ngroups_swapped = max_seqlen_q == 1 && sizes[0] == batch_size && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size % 8 == 0 && !alibi_slopes_.has_value();
+     const int ngroups = num_heads / num_heads_k;
+     if (seqlenq_ngroups_swapped) {
+         q = q.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2).reshape({batch_size * ngroups, num_heads_k, head_size});
+@@ -722,9 +760,8 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     const int total_q = q.sizes()[0];
+ 
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+-    TORCH_CHECK(head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
++    TORCH_CHECK(head_size > 0 && head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
+     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+ 
+     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
+     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+@@ -745,7 +782,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     if (seqused_k.has_value()){
+         auto seqused_k_ = seqused_k.value();
+         TORCH_CHECK(seqused_k_.dtype() == torch::kInt32, "seqused_k must have dtype int32");
+-        TORCH_CHECK(seqused_k_.is_cuda(), "seqused_k must be on CUDA device");
++        CHECK_DEVICE(seqused_k_);
+         TORCH_CHECK(seqused_k_.is_contiguous(), "seqused_k must be contiguous");
+         CHECK_SHAPE(seqused_k_, batch_size);
+     }
+@@ -770,20 +807,21 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
+ 
+     auto opts = q.options();
+-    auto softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(at::kFloat));
++    at::Tensor softmax_lse;
++    if constexpr (!OutputOnly) { softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(at::kFloat)); }
+     at::Tensor p;
+     // Only return softmax if there's dropout to reduce compilation time
+     if (return_softmax) {
+         TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+         p = torch::empty({ batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded }, opts);
+     }
+-    else {
++    else if constexpr (!OutputOnly) {
+         p = torch::empty({ 0 }, opts);
+     }
+ 
+     if (zero_tensors) {
+         out.zero_();
+-        softmax_lse.fill_(-std::numeric_limits<float>::infinity());
++        if constexpr (!OutputOnly) { softmax_lse.fill_(-std::numeric_limits<float>::infinity()); }
+         if (return_softmax) {p.zero_();}
+     }
+ 
+@@ -799,7 +837,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+                      cu_seqlens_k.data_ptr(),
+                      seqused_k.has_value() ? seqused_k.value().data_ptr() : nullptr,
+                      return_softmax ? p.data_ptr() : nullptr,
+-                     softmax_lse.data_ptr(),
++                     OutputOnly ? nullptr : softmax_lse.data_ptr(),
+                      p_dropout,
+                      softmax_scale,
+                      window_size_left,
+@@ -823,7 +861,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         std::tie(softmax_lse_accum, out_accum) =
+             set_params_splitkv(params, batch_size, num_heads, head_size,
+                                max_seqlen_k, max_seqlen_q, head_size_rounded,
+-                               p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
++                               p_dropout, /*num_splits*/ 0, get_num_sm(input_device.index()), opts);
+     }
+ 
+     if (leftpad_k_.has_value()) {
+@@ -838,7 +876,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+ 
+     at::Tensor rng_state;
+     if (p_dropout > 0.0f) {
+-        int64_t counter_offset = params.b * params.h * 32;
++        int64_t counter_offset = int64_t(params.b) * params.h * 32;
+         rng_state = torch::empty({2}, opts.dtype(at::kLong));
+         // Forward kernel will populate memory with the seed and offset.
+         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+@@ -848,21 +886,21 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         std::lock_guard<std::mutex> lock(gen->mutex_);
+         params.philox_args = gen->philox_cuda_state(counter_offset);
+     } else {
+-        rng_state = torch::empty({0}, opts.dtype(at::kLong));
++        if constexpr (!OutputOnly) { rng_state = torch::empty({0}, opts.dtype(at::kLong)); }
+         params.rng_state = nullptr;
+     }
+ 
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+     if (max_seqlen_q == 0 || total_q == 0) {
+         // Nothing to compute; return empty outputs without launching a 0-block grid.
+     } else if (max_seqlen_k > 0) {
+-        auto stream = at::cuda::getCurrentCUDAStream().stream();
++        auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
+         run_mha_fwd(params, stream, paged_KV);
+     } else {
+         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+         out.zero_();
+-        softmax_lse.fill_(std::numeric_limits<float>::infinity());
++        if constexpr (!OutputOnly) { softmax_lse.fill_(std::numeric_limits<float>::infinity()); }
+     }
+ 
+     if (seqlenq_ngroups_swapped) {
+@@ -870,10 +908,25 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         int64_t size_after[] = {batch_size, num_heads_k * max_seqlen_q, head_size};
+         out = out.reshape(size_before).transpose(1, 2).reshape(size_after);
+         q = q.reshape(size_before).transpose(1, 2).reshape(size_after);
+-        softmax_lse = softmax_lse.reshape({num_heads * max_seqlen_q, batch_size});
++        if constexpr (!OutputOnly) { softmax_lse = softmax_lse.reshape({num_heads * max_seqlen_q, batch_size}); }
+     }
+ 
+-    return {out, softmax_lse, p, rng_state};
++    if constexpr (OutputOnly) {
++        return out;
++    } else {
++        return std::vector<at::Tensor>{out, softmax_lse, p, rng_state};
++    }
++}
++
++static uint64_t* backward_rng_state(const c10::optional<at::Tensor>& saved, bool dropout,
++                                    c10::Device input_device) {
++    if (!dropout) { return nullptr; }
++    TORCH_CHECK(saved.has_value(), "Dropout backward requires the RNG state returned by forward.");
++    const auto& state = saved.value();
++    CHECK_DEVICE(state);
++    TORCH_CHECK(state.scalar_type() == at::kLong && state.is_contiguous() && state.numel() == 2,
++                "Expected the two int64 RNG values saved by forward.");
++    return reinterpret_cast<uint64_t*>(state.data_ptr<int64_t>());
+ }
+ 
+ void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
+@@ -913,14 +966,16 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     if (is_causal) { window_size_right = 0; }
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+-    at::cuda::CUDAGuard device_guard{q.device()};
++    TORCH_CHECK(q.is_cuda(), "q must be on CUDA");
++    const auto input_device = q.device();
++    at::cuda::CUDAGuard device_guard{input_device};
+ 
+-    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    auto [cc_major, cc_minor] = get_compute_capability(input_device.index());
+     bool is_sm8x_min = cc_major >= 8;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     bool is_dropout = p_dropout > 0.0;
+-    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
+ 
+     auto q_dtype = q.dtype();
+     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
+@@ -939,6 +994,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "out tensor must have contiguous last dimension");
+     TORCH_CHECK(dout.numel() == 0 || dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+ 
++    TORCH_CHECK(q.dim() == 4, "q must be 4D");
+     const auto sizes = q.sizes();
+ 
+     const int batch_size = sizes[0];
+@@ -949,8 +1005,8 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     const int num_heads_k = k.size(2);
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+     TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
+-    TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    TORCH_CHECK(head_size > 0 && head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+ 
+     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+     const int head_size_rounded = head_size <= 192 ? round_multiple(head_size, 32) : 256;
+@@ -968,6 +1024,10 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size);
+     CHECK_SHAPE(dout, batch_size, seqlen_q, num_heads, head_size);
+ 
++    TORCH_CHECK(softmax_lse.scalar_type() == at::kFloat && softmax_lse.is_contiguous(),
++                "softmax_lse must be contiguous float32");
++    CHECK_SHAPE(softmax_lse, batch_size, num_heads, seqlen_q);
++
+     at::Tensor dq, dk, dv;
+     if (dq_.has_value()) {
+         dq = dq_.value();
+@@ -1009,7 +1069,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+         if (!deterministic) {
+             dq_accum = torch::empty({batch_size, seqlen_q_rounded, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
+         } else {
+-            const int nsplits = (get_num_sm(get_current_device()) + batch_size * num_heads - 1) / (batch_size * num_heads);
++            const int nsplits = (get_num_sm(input_device.index()) + batch_size * num_heads - 1) / (batch_size * num_heads);
+             dq_accum = torch::zeros({nsplits, batch_size, seqlen_q_rounded, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
+         }
+         // dk_accum = torch::empty({batch_size, num_heads_k, seqlen_k_rounded, head_size_rounded}, opts.dtype(at::kFloat));
+@@ -1055,31 +1115,9 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+ 
+     auto launch = &run_mha_bwd;
+ 
+-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
+-
+-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+-    int64_t counter_offset = params.b * params.h * 32;
++    params.rng_state = backward_rng_state(rng_state, is_dropout, input_device);
+ 
+-    at::Tensor rng_state_buf;
+-    if (rng_state.has_value() && rng_state.value().numel() >= 2) {
+-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
+-    } else if (is_dropout) {
+-        // See Note [Acquire lock when using random generators]
+-        std::lock_guard<std::mutex> lock(gen->mutex_);
+-        params.philox_args = gen->philox_cuda_state(counter_offset);
+-        auto seeds = at::cuda::philox::unpack(params.philox_args);
+-        auto cpu_rng = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+-        auto *cpu_ptr = reinterpret_cast<uint64_t*>(cpu_rng.data_ptr());
+-        cpu_ptr[0] = std::get<0>(seeds);
+-        cpu_ptr[1] = std::get<1>(seeds);
+-        rng_state_buf = cpu_rng.to(q.device());
+-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state_buf.data_ptr());
+-    } else {
+-        params.rng_state = nullptr;
+-    }
+-
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+     if (seqlen_q > 0 && seqlen_k > 0) {
+         launch(params, stream);
+@@ -1132,14 +1170,16 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     if (is_causal) { window_size_right = 0; }
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+-    at::cuda::CUDAGuard device_guard{q.device()};
++    TORCH_CHECK(q.is_cuda(), "q must be on CUDA");
++    const auto input_device = q.device();
++    at::cuda::CUDAGuard device_guard{input_device};
+ 
+-    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    auto [cc_major, cc_minor] = get_compute_capability(input_device.index());
+     bool is_sm8x_min = cc_major >= 8;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     bool is_dropout = p_dropout > 0.0;
+-    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
+ 
+     auto q_dtype = q.dtype();
+     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
+@@ -1163,6 +1203,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     CHECK_CONTIGUOUS(cu_seqlens_q);
+     CHECK_CONTIGUOUS(cu_seqlens_k);
+ 
++    TORCH_CHECK(q.dim() == 3, "q must be 3D");
+     const auto sizes = q.sizes();
+ 
+     const int total_q = sizes[0];
+@@ -1173,8 +1214,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     const int num_heads_k = k.size(1);
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+     TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
+-    TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    TORCH_CHECK(head_size > 0 && head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+ 
+     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+@@ -1193,6 +1234,10 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
+     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+ 
++    TORCH_CHECK(softmax_lse.scalar_type() == at::kFloat && softmax_lse.is_contiguous(),
++                "softmax_lse must be contiguous float32");
++    CHECK_SHAPE(softmax_lse, num_heads, total_q);
++
+     at::Tensor dq, dk, dv;
+     if (dq_.has_value()) {
+         dq = dq_.value();
+@@ -1242,7 +1287,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+         if (!deterministic) {
+             dq_accum = torch::empty({total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
+         } else {
+-            const int nsplits = (get_num_sm(get_current_device()) + batch_size * num_heads - 1) / (batch_size * num_heads);
++            const int nsplits = (get_num_sm(input_device.index()) + batch_size * num_heads - 1) / (batch_size * num_heads);
+             dq_accum = torch::zeros({nsplits, total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
+         }
+     }
+@@ -1292,31 +1337,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+ 
+     auto launch = &run_mha_bwd;
+ 
+-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
+-
+-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+-    int64_t counter_offset = params.b * params.h * 32;
+-
+-    at::Tensor rng_state_buf;
+-    if (rng_state.has_value() && rng_state.value().numel() >= 2) {
+-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
+-    } else if (is_dropout) {
+-        // See Note [Acquire lock when using random generators]
+-        std::lock_guard<std::mutex> lock(gen->mutex_);
+-        params.philox_args = gen->philox_cuda_state(counter_offset);
+-        auto seeds = at::cuda::philox::unpack(params.philox_args);
+-        auto cpu_rng = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+-        auto *cpu_ptr = reinterpret_cast<uint64_t*>(cpu_rng.data_ptr());
+-        cpu_ptr[0] = std::get<0>(seeds);
+-        cpu_ptr[1] = std::get<1>(seeds);
+-        rng_state_buf = cpu_rng.to(q.device());
+-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state_buf.data_ptr());
+-    } else {
+-        params.rng_state = nullptr;
+-    }
++    params.rng_state = backward_rng_state(rng_state, is_dropout, input_device);
+ 
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+     if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+         launch(params, stream);
+@@ -1361,9 +1384,11 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+                 ) {
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+-    at::cuda::CUDAGuard device_guard{q.device()};
++    TORCH_CHECK(q.is_cuda(), "q must be on CUDA");
++    const auto input_device = q.device();
++    at::cuda::CUDAGuard device_guard{input_device};
+ 
+-    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    auto [cc_major, cc_minor] = get_compute_capability(input_device.index());
+     bool is_sm8x_min = cc_major >= 8;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+@@ -1389,6 +1414,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         TORCH_CHECK(block_table.stride(-1) == 1, "block_table must have contiguous last dimension");
+     }
+ 
++    TORCH_CHECK(q.dim() == 4, "q must be 4D");
+     const auto sizes = q.sizes();
+ 
+     const int batch_size = sizes[0];
+@@ -1404,8 +1430,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     const int num_heads_k = kcache.size(2);
+     const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+-    TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
+-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    TORCH_CHECK(head_size_og > 0 && head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
++    TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+ 
+     // causal=true is the same as causal=false in this case
+     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
+@@ -1582,7 +1608,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     at::Tensor softmax_lse_accum, out_accum;
+     std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+         params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
+-        head_size_rounded, /*dropout*/ 0.f, num_splits, get_num_sm(get_current_device()), opts);
++        head_size_rounded, /*dropout*/ 0.f, num_splits, get_num_sm(input_device.index()), opts);
+ 
+     if (paged_KV) {
+         params.block_table = block_table.data_ptr<int>();
+@@ -1591,9 +1617,9 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     params.page_block_size = page_block_size;
+ 
+ 
+-    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+-    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
+     // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
+     // or paged KV cache
+     if (seqlen_q == 0) {
+@@ -1627,7 +1653,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.doc() = "FlashAttention";
+     m.def("fwd", &mha_fwd, "Forward pass");
+     m.def("fwd_inference", &mha_fwd_inference, "Fast inference forward pass");
+-    m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
++    m.def("fwd_qkvpacked_inference", &mha_fwd_qkvpacked_inference, "Packed QKV inference");
++    m.def("fwd_kvpacked_inference", &mha_fwd_kvpacked_inference, "Packed KV inference");
++    m.def("varlen_fwd", &mha_varlen_fwd<false>, "Forward pass (variable length)");
++    m.def("varlen_fwd_inference", &mha_varlen_fwd<true>, "Output-only inference (variable length)");
+     m.def("bwd", &mha_bwd, "Backward pass");
+     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+     m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
+diff --git a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..f78d09a8b60402e2e543323a79ee9c514d420a16
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+@@ -0,0 +1,29 @@
++// Small, noncausal FP16 self-attention specializations for consumer Blackwell.
++#include "flash_fwd_launch_template.h"
++
++template<int TileN, bool EvenMN>
++static void run_vision_tile(const Flash_fwd_params& params, cudaStream_t stream) {
++    using Traits = Flash_fwd_kernel_traits<32, 32, TileN, 2, true, true, cutlass::half_t>;
++    static_assert(Traits::kSmemSize < 48 * 1024);
++    const dim3 grid((params.seqlen_q + 31) / 32, params.b, params.h);
++    flash_fwd_kernel<Traits, false, false, false, false, EvenMN, true, false, false>
++        <<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(params);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++bool try_sm120_vision_fwd(const Flash_fwd_params& params, cudaStream_t stream) {
++    const int64_t groups = int64_t(params.b) * params.h;
++    const int tokens = params.seqlen_q;
++    if (tokens != params.seqlen_k || params.h != params.h_k || params.num_splits != 1) { return false; }
++    // A second warp pair is unnecessary on these short, aligned rows.
++    if (groups <= 8 && tokens <= 512 && tokens % 128 == 0) {
++        run_vision_tile<128, true>(params, stream);
++        return true;
++    }
++    // YOLOv13 at 640px: 32-row tiles reduce work on the last tile in batch inference.
++    if (tokens == 400 && (groups == 32 || groups == 64)) {
++        run_vision_tile<64, false>(params, stream);
++        return true;
++    }
++    return false;
++}
+diff --git a/flash_attn/bert_padding.py b/flash_attn/bert_padding.py
+index b6ea8a5656b85f2579331c5479bfcbd6a573c071..cd73f504f7bf1c7c0c0f9c8fcf8ab2b1a3054e7d 100644
+--- a/flash_attn/bert_padding.py
++++ b/flash_attn/bert_padding.py
+@@ -2,27 +2,6 @@
+ 
+ import torch
+ import torch.nn.functional as F
+-try:
+-    from einops import rearrange, repeat
+-except ImportError:
+-    def rearrange(tensor, pattern, **axes_lengths):
+-        if pattern == "b ... -> b (...)":
+-            return tensor.reshape(tensor.shape[0], -1)
+-        if pattern == "b s ... -> (b s) ...":
+-            return tensor.reshape(-1, *tensor.shape[2:])
+-        if pattern == "(b s) ... -> b s ...":
+-            b = axes_lengths["b"]
+-            return tensor.reshape(b, tensor.shape[0] // b, *tensor.shape[1:])
+-        raise ImportError(
+-            f"einops is required for pattern {pattern!r}. Install with `pip install einops`."
+-        )
+-
+-    def repeat(tensor, pattern, **axes_lengths):
+-        if pattern == "z -> z d":
+-            return tensor.unsqueeze(1).expand(-1, axes_lengths["d"])
+-        raise ImportError(
+-            f"einops is required for pattern {pattern!r}. Install with `pip install einops`."
+-        )
+ 
+ 
+ class IndexFirstAxis(torch.autograd.Function):
+@@ -30,29 +9,14 @@ class IndexFirstAxis(torch.autograd.Function):
+     def forward(ctx, input, indices):
+         ctx.save_for_backward(indices)
+         assert input.ndim >= 2
+-        ctx.first_axis_dim, other_shape = input.shape[0], input.shape[1:]
+-        second_dim = other_shape.numel()
+-        # TD [2022-03-04] For some reason torch.gather is a bit faster than indexing.
+-        # return input[indices]
+-        return torch.gather(
+-            rearrange(input, "b ... -> b (...)"), 0, repeat(indices, "z -> z d", d=second_dim)
+-        ).reshape(-1, *other_shape)
++        ctx.first_axis_dim = input.shape[0]
++        return input.index_select(0, indices)
+ 
+     @staticmethod
+     def backward(ctx, grad_output):
+         (indices,) = ctx.saved_tensors
+-        assert grad_output.ndim >= 2
+-        other_shape = grad_output.shape[1:]
+-        grad_output = rearrange(grad_output, "b ... -> b (...)")
+-        grad_input = torch.zeros(
+-            [ctx.first_axis_dim, grad_output.shape[1]],
+-            device=grad_output.device,
+-            dtype=grad_output.dtype,
+-        )
+-        # TD [2022-03-04] For some reason torch.scatter is a bit faster than indexing.
+-        # grad_input[indices] = grad_output
+-        grad_input.scatter_(0, repeat(indices, "z -> z d", d=grad_output.shape[1]), grad_output)
+-        return grad_input.reshape(ctx.first_axis_dim, *other_shape), None
++        grad_input = grad_output.new_zeros((ctx.first_axis_dim, *grad_output.shape[1:]))
++        return grad_input.index_add_(0, indices, grad_output), None
+ 
+ 
+ index_first_axis = IndexFirstAxis.apply
+@@ -89,9 +53,6 @@ class IndexFirstAxisResidual(torch.autograd.Function):
+     def forward(ctx, input, indices):
+         ctx.save_for_backward(indices)
+         assert input.ndim >= 2
+-        ctx.first_axis_dim, other_shape = input.shape[0], input.shape[1:]
+-        second_dim = other_shape.numel()
+-        # TD [2022-03-04] For some reason torch.gather is a bit faster than indexing.
+         output = input[indices]
+         # We don't want to reshape input (b ... -> b (...)) since it could change the channel_last
+         # memory format to channel_first. In other words, input might not be contiguous.
+@@ -101,15 +62,8 @@ class IndexFirstAxisResidual(torch.autograd.Function):
+     @staticmethod
+     def backward(ctx, grad_output, grad_residual):
+         (indices,) = ctx.saved_tensors
+-        assert grad_output.ndim >= 2
+-        other_shape = grad_output.shape[1:]
+-        assert grad_residual.shape[1:] == other_shape
+-        grad_input = grad_residual
+-        # grad_input[indices] += grad_output
+-        indices = indices.reshape(indices.shape[0], *((1,) * (grad_output.ndim - 1)))
+-        indices = indices.expand_as(grad_output)
+-        grad_input.scatter_add_(0, indices, grad_output)
+-        return grad_input.reshape(ctx.first_axis_dim, *other_shape), None
++        # grad_residual may be expanded or shared with another branch of the graph.
++        return grad_residual.index_put((indices,), grad_output, accumulate=True), None
+ 
+ 
+ index_first_axis_residual = IndexFirstAxisResidual.apply
+@@ -126,13 +80,13 @@ def unpad_input(hidden_states, attention_mask, unused_mask=None):
+         indices: (total_nnz), the indices of masked tokens from the flattened input sequence.
+         cu_seqlens: (batch + 1), the cumulative sequence lengths, used to index into hidden_states.
+         max_seqlen_in_batch: int
+-        seqused: (batch), returns the number of tokens selected in attention_mask + unused_mask.
++        seqused: (batch), number of tokens selected by attention_mask in each row.
+     """
+-    all_masks = (attention_mask + unused_mask) if unused_mask is not None else attention_mask
+-    seqlens_in_batch = all_masks.sum(dim=-1, dtype=torch.int32)
+     used_seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
++    all_masks = attention_mask if unused_mask is None else torch.logical_or(attention_mask, unused_mask)
++    seqlens_in_batch = used_seqlens_in_batch if unused_mask is None else all_masks.sum(dim=-1, dtype=torch.int32)
+     indices = torch.nonzero(all_masks.flatten(), as_tuple=False).flatten()
+-    max_seqlen_in_batch = seqlens_in_batch.max().item()
++    max_seqlen_in_batch = seqlens_in_batch.max().item() if seqlens_in_batch.numel() else 0
+     cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
+     # TD [2022-03-04] We don't want to index with a bool mask, because Pytorch will expand the
+     # bool mask, then call nonzero to get the indices, then index with those. The indices is @dim
+@@ -140,7 +94,7 @@ def unpad_input(hidden_states, attention_mask, unused_mask=None):
+     # index with integer indices. Moreover, torch's index is a bit slower than it needs to be,
+     # so we write custom forward and backward to make it a bit faster.
+     return (
+-        index_first_axis(rearrange(hidden_states, "b s ... -> (b s) ..."), indices),
++        index_first_axis(hidden_states.flatten(0, 1), indices),
+         indices,
+         cu_seqlens,
+         max_seqlen_in_batch,
+@@ -206,7 +160,7 @@ def unpad_input_for_concatenated_sequences(hidden_states, attention_mask_in_leng
+     real_indices_idx = torch.nonzero(attention_mask_in_length.flatten(), as_tuple=False).flatten()
+     seqlens_in_batch = attention_mask_in_length.flatten()[real_indices_idx]
+     indices = torch.nonzero(attention_mask_2d.flatten(), as_tuple=False).flatten()
+-    max_seqlen_in_batch = seqlens_in_batch.max().item()
++    max_seqlen_in_batch = seqlens_in_batch.max().item() if seqlens_in_batch.numel() else 0
+     cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
+     # TD [2022-03-04] We don't want to index with a bool mask, because Pytorch will expand the
+     # bool mask, then call nonzero to get the indices, then index with those. The indices is @dim
+@@ -214,7 +168,7 @@ def unpad_input_for_concatenated_sequences(hidden_states, attention_mask_in_leng
+     # index with integer indices. Moreover, torch's index is a bit slower than it needs to be,
+     # so we write custom forward and backward to make it a bit faster.
+     return (
+-        index_first_axis(rearrange(hidden_states, "b s ... -> (b s) ..."), indices),
++        index_first_axis(hidden_states.flatten(0, 1), indices),
+         indices,
+         cu_seqlens,
+         max_seqlen_in_batch,
+@@ -231,8 +185,5 @@ def pad_input(hidden_states, indices, batch, seqlen):
+     Return:
+         hidden_states: (batch, seqlen, ...)
+     """
+-    dim = hidden_states.shape[-1]
+-    # output = torch.zeros((batch * seqlen), dim, device=hidden_states.device, dtype=hidden_states.dtype)
+-    # output[indices] = hidden_states
+     output = index_put_first_axis(hidden_states, indices, batch * seqlen)
+-    return rearrange(output, "(b s) ... -> b s ...", b=batch)
++    return output.unflatten(0, (batch, seqlen))
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a0e1afe6f 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -54,6 +54,8 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
+         return 64
+ 
+ 
++_HAS_PACKED_INFERENCE = hasattr(flash_attn_gpu, "fwd_qkvpacked_inference")
++_HAS_VARLEN_INFERENCE = hasattr(flash_attn_gpu, "varlen_fwd_inference")
+ _HAS_FWD_INFERENCE = hasattr(flash_attn_gpu, "fwd_inference")
+ _torch_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+ 
+@@ -144,7 +146,8 @@ def _flash_attn_forward_fake(
+     p = torch.empty((0,), dtype=q.dtype, device=q.device, layout=q.layout)
+     if return_softmax:
+         p = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128), round_multiple(seqlen_k, 128)), dtype=q.dtype, device=q.device, layout=q.layout)
+-    rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
++    rng_size = 2 if dropout_p > 0 or torch.version.hip is not None else 0
++    rng_state = torch.empty((rng_size,), dtype=torch.int64, device=q.device)
+ 
+     return out, softmax_lse, p, rng_state
+ 
+@@ -240,7 +243,8 @@ def _flash_attn_varlen_forward_fake(
+     seqlen_k_rounded = round_multiple(max_seqlen_k, 128)
+     if return_softmax:
+         p = torch.empty((batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded), dtype=q.dtype, device=q.device, layout=q.layout)
+-    rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
++    rng_size = 2 if dropout_p > 0 or torch.version.hip is not None else 0
++    rng_state = torch.empty((rng_size,), dtype=torch.int64, device=q.device)
+     return out, softmax_lse, p, rng_state
+ 
+ 
+@@ -471,7 +475,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
+         is_grad = is_grad_enabled and qkv.requires_grad
+         if softmax_scale is None:
+             softmax_scale = qkv.shape[-1] ** (-0.5)
+-        q, k, v = qkv[:, :, 0].detach(), qkv[:, :, 1].detach(), qkv[:, :, 2].detach()
++        q, k, v = qkv.detach().unbind(2)
+         head_size_og = q.size(3)
+         if head_size_og % 8 != 0:
+             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
+@@ -518,9 +522,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
+             v,
+             out,
+             softmax_lse,
+-            dqkv[:, :, 0],
+-            dqkv[:, :, 1],
+-            dqkv[:, :, 2],
++            *dqkv.unbind(2),
+             ctx.dropout_p,
+             ctx.softmax_scale,
+             ctx.causal,
+@@ -555,7 +557,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
+         is_grad = is_grad_enabled and qkv.requires_grad
+         if softmax_scale is None:
+             softmax_scale = qkv.shape[-1] ** (-0.5)
+-        q, k, v = qkv[:, 0].detach(), qkv[:, 1].detach(), qkv[:, 2].detach()
++        q, k, v = qkv.detach().unbind(1)
+         head_size_og = q.size(2)
+         if head_size_og % 8 != 0:
+             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
+@@ -608,9 +610,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
+             v,
+             out,
+             softmax_lse,
+-            dqkv[:, 0],
+-            dqkv[:, 1],
+-            dqkv[:, 2],
++            *dqkv.unbind(1),
+             cu_seqlens,
+             cu_seqlens,
+             ctx.max_seqlen,
+@@ -650,7 +650,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
+         )
+         if softmax_scale is None:
+             softmax_scale = q.shape[-1] ** (-0.5)
+-        k, v = kv[:, :, 0].detach(), kv[:, :, 1].detach()
++        k, v = kv.detach().unbind(2)
+         head_size_og = q.size(3)
+         if head_size_og % 8 != 0:
+             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
+@@ -699,8 +699,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
+             out,
+             softmax_lse,
+             dq,
+-            dkv[:, :, 0],
+-            dkv[:, :, 1],
++            *dkv.unbind(2),
+             ctx.dropout_p,
+             ctx.softmax_scale,
+             ctx.causal,
+@@ -741,7 +740,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
+         )
+         if softmax_scale is None:
+             softmax_scale = q.shape[-1] ** (-0.5)
+-        k, v = kv[:, 0].detach(), kv[:, 1].detach()
++        k, v = kv.detach().unbind(1)
+         head_size_og = q.size(2)
+         if head_size_og % 8 != 0:
+             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
+@@ -799,8 +798,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
+             out,
+             softmax_lse,
+             dq,
+-            dkv[:, 0],
+-            dkv[:, 1],
++            *dkv.unbind(1),
+             cu_seqlens_q,
+             cu_seqlens_k,
+             ctx.max_seqlen_q,
+@@ -1057,7 +1055,7 @@ def flash_attn_qkvpacked_func(
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
+     if (
+-        _HAS_FWD_INFERENCE
++        _HAS_PACKED_INFERENCE
+         and not return_attn_probs
+         and dropout_p == 0.0
+         and not (torch.is_grad_enabled() and qkv.requires_grad)
+@@ -1065,10 +1063,8 @@ def flash_attn_qkvpacked_func(
+     ):
+         if softmax_scale is None:
+             softmax_scale = qkv.shape[-1] ** (-0.5)
+-        return flash_attn_gpu.fwd_inference(
+-            qkv[:, :, 0],
+-            qkv[:, :, 1],
+-            qkv[:, :, 2],
++        return flash_attn_gpu.fwd_qkvpacked_inference(
++            qkv,
+             alibi_slopes,
+             softmax_scale,
+             causal,
+@@ -1154,7 +1150,7 @@ def flash_attn_kvpacked_func(
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
+     if (
+-        _HAS_FWD_INFERENCE
++        _HAS_PACKED_INFERENCE
+         and not return_attn_probs
+         and dropout_p == 0.0
+         and not (torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad))
+@@ -1162,10 +1158,9 @@ def flash_attn_kvpacked_func(
+     ):
+         if softmax_scale is None:
+             softmax_scale = q.shape[-1] ** (-0.5)
+-        return flash_attn_gpu.fwd_inference(
++        return flash_attn_gpu.fwd_kvpacked_inference(
+             q,
+-            kv[:, :, 0],
+-            kv[:, :, 1],
++            kv,
+             alibi_slopes,
+             softmax_scale,
+             causal,
+@@ -1285,6 +1280,21 @@ def flash_attn_func(
+     )
+ 
+ 
++def _varlen_inference(q, k, v, cu_q, cu_k, max_q, max_k, scale, causal, window, softcap, alibi, block_table=None):
++    head_dim = q.size(-1)
++    if scale is None:
++        scale = head_dim ** -0.5
++    pad = -head_dim % 8
++    if pad:
++        q, k, v = (torch.nn.functional.pad(x, (0, pad)) for x in (q, k, v))
++    out = flash_attn_gpu.varlen_fwd_inference(
++        maybe_contiguous(q), maybe_contiguous(k), maybe_contiguous(v), None,
++        cu_q, cu_k, None, None, block_table, alibi, max_q, max_k, 0.0, scale,
++        False, causal, window[0], window[1], softcap, False, None,
++    )
++    return out[..., :head_dim] if pad else out
++
++
+ def flash_attn_varlen_qkvpacked_func(
+     qkv,
+     cu_seqlens,
+@@ -1335,6 +1345,12 @@ def flash_attn_varlen_qkvpacked_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (_HAS_VARLEN_INFERENCE and not return_attn_probs and dropout_p == 0.0
++            and not (torch.is_grad_enabled() and qkv.requires_grad) and not _is_compiling()):
++        return _varlen_inference(
++            *qkv.unbind(1), cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
++            softmax_scale, causal, window_size, softcap, alibi_slopes,
++        )
+     return FlashAttnVarlenQKVPackedFunc.apply(
+         qkv,
+         cu_seqlens,
+@@ -1424,6 +1440,12 @@ def flash_attn_varlen_kvpacked_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (_HAS_VARLEN_INFERENCE and not return_attn_probs and dropout_p == 0.0
++            and not (torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad)) and not _is_compiling()):
++        return _varlen_inference(
++            q, *kv.unbind(1), cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
++            softmax_scale, causal, window_size, softcap, alibi_slopes,
++        )
+     return FlashAttnVarlenKVPackedFunc.apply(
+         q,
+         kv,
+@@ -1516,6 +1538,12 @@ def flash_attn_varlen_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (_HAS_VARLEN_INFERENCE and not return_attn_probs and dropout_p == 0.0
++            and not (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)) and not _is_compiling()):
++        return _varlen_inference(
++            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
++            softmax_scale, causal, window_size, softcap, alibi_slopes, block_table,
++        )
+     return FlashAttnVarlenFunc.apply(
+         q,
+         k,
+diff --git a/setup.py b/setup.py
+index 81fa961d87d2a7640567b1ffde2f76ccf8ccd0f7..542f7946f4db884807bb7f869b7ba2f26498a6f7 100644
+--- a/setup.py
++++ b/setup.py
+@@ -80,9 +80,9 @@ def selected_head_dims():
+         return list(ALL_HEAD_DIMS)
+     dims = [d.strip() for d in raw.replace(",", ";").split(";") if d.strip()]
+     invalid = [d for d in dims if d not in ALL_HEAD_DIMS]
+-    if invalid:
++    if not dims or invalid:
+         raise ValueError(f"Unsupported FLASH_ATTN_HEAD_DIMS: {invalid}. Valid: {ALL_HEAD_DIMS}")
+-    return dims
++    return [d for d in ALL_HEAD_DIMS if d in dims]
+ 
+ 
+ @functools.lru_cache(maxsize=None)
+@@ -216,6 +216,8 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
+     head_dims = selected_head_dims()
+     hdim_defines = [f"-DFLASHATTENTION_ENABLE_HDIM_{d}" for d in head_dims]
+     cuda_sources = ["csrc/flash_attn/flash_api.cpp"]
++    if "32" in head_dims:
++        cuda_sources.append("csrc/flash_attn/src/flash_fwd_sm120_vision.cu")
+     for prefix in (
+         "flash_fwd_hdim",
+         "flash_fwd_split_hdim",
+@@ -257,7 +259,6 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
+                         # "-DFLASHATTENTION_DISABLE_UNEVEN_K",
+                         # "-DFLASHATTENTION_DISABLE_LOCAL",
+                     ]
+-                    + hdim_defines
+                     + cc_flag
+                     + (["-Xcompiler=/Zc:preprocessor"] if sys.platform == "win32" else [])
+                 ),
