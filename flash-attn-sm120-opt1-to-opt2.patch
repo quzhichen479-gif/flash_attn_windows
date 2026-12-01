@@ -1,5 +1,5 @@
 diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
-index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b878dff2f 100644
+index 59148dd2f69ab9948793275ba93156c173a8cb10..1538be20fb4a3f6ee4d8298cbd777ed8ffa6f465 100644
 --- a/csrc/flash_attn/flash_api.cpp
 +++ b/csrc/flash_attn/flash_api.cpp
 @@ -8,7 +8,6 @@
@@ -61,7 +61,7 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
  std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params, const int batch_size,
      const int num_heads, const int head_size, const int max_seqlen_k, const int max_seqlen_q,
      const int head_size_rounded, const float p_dropout,
-@@ -306,7 +309,7 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+@@ -306,26 +309,26 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
              const bool is_kvcache_path = params.knew_ptr != nullptr || params.block_table != nullptr || params.cache_batch_idx != nullptr;
              // Avoid expensive 2-pass Split-KV (FP32 workspace + combine kernel) on medium self-attention
              // shapes like seqlen_q=400, seqlen_k=400 where single-pass 64x64 is significantly faster.
@@ -70,7 +70,19 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
                  params.num_splits = 1;
              } else {
                  // We multiply number of SMs by 2 to hard-code the fact that we're using 128 threads per block.
-@@ -325,7 +328,7 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+                 params.num_splits = num_splits_heuristic(batch_size * num_heads * num_m_blocks, num_sm * 2, num_n_blocks, 128);
+             }
+         }
++        TORCH_CHECK(params.num_splits <= 128, "num_splits > 128 not supported");
+         if (params.num_splits > 1) {
+             softmax_lse_accum = torch::empty({params.num_splits, batch_size, num_heads, max_seqlen_q}, opts.dtype(at::kFloat));
+             out_accum = torch::empty({params.num_splits, batch_size, num_heads, max_seqlen_q, head_size_rounded}, opts.dtype(at::kFloat));
+             params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
+             params.oaccum_ptr = out_accum.data_ptr();
+         }
+-        TORCH_CHECK(params.num_splits <= 128, "num_splits > 128 not supported");
+     }
+ 
      return std::make_tuple(softmax_lse_accum, out_accum);
  }
  
@@ -525,11 +537,11 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
  
 -    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
 -        gen_, at::cuda::detail::getDefaultCUDAGenerator());
--
--    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
--    int64_t counter_offset = params.b * params.h * 32;
 +    params.rng_state = backward_rng_state(rng_state, is_dropout, input_device);
  
+-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+-    int64_t counter_offset = params.b * params.h * 32;
+-
 -    at::Tensor rng_state_buf;
 -    if (rng_state.has_value() && rng_state.value().numel() >= 2) {
 -        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
@@ -603,15 +615,29 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
      at::Tensor dq, dk, dv;
      if (dq_.has_value()) {
          dq = dq_.value();
-@@ -1242,7 +1287,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+@@ -1227,7 +1272,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     bool loop = true;
+ 
+     auto opts = q.options();
+-    auto softmax_d = torch::empty({num_heads, total_q + 128 * batch_size}, opts.dtype(at::kFloat));
++    auto softmax_d = torch::empty({num_heads, int64_t(total_q) + 128LL * batch_size}, opts.dtype(at::kFloat));
+     at::Tensor dq_accum;
+     if (loop) {
+         // We don't want to allocate dq_accum of size (batch, seqlen_q_rounded, num_heads, head_size_rounded)
+@@ -1240,10 +1285,10 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+         // allowed to do. So we won't have to do any bound checking, and performance should stay the same.
+         // Same holds for softmax_d, since LSE is stored in unpadded format.
          if (!deterministic) {
-             dq_accum = torch::empty({total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
+-            dq_accum = torch::empty({total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
++            dq_accum = torch::empty({int64_t(total_q) + 128LL * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
          } else {
 -            const int nsplits = (get_num_sm(get_current_device()) + batch_size * num_heads - 1) / (batch_size * num_heads);
+-            dq_accum = torch::zeros({nsplits, total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
 +            const int nsplits = (get_num_sm(input_device.index()) + batch_size * num_heads - 1) / (batch_size * num_heads);
-             dq_accum = torch::zeros({nsplits, total_q + 128 * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
++            dq_accum = torch::zeros({nsplits, int64_t(total_q) + 128LL * batch_size, num_heads, head_size_rounded}, opts.dtype(at::kFloat));
          }
      }
+ 
 @@ -1292,31 +1337,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
  
      auto launch = &run_mha_bwd;
@@ -668,9 +694,12 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
      const auto sizes = q.sizes();
  
      const int batch_size = sizes[0];
-@@ -1404,8 +1430,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+@@ -1403,9 +1429,11 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     const int seqlen_k = !paged_KV ? kcache.size(1) : max_num_blocks_per_seq * page_block_size;
      const int num_heads_k = kcache.size(2);
      const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
++    TORCH_CHECK(cache_batch_idx_.has_value() || batch_size_c >= batch_size, "KV cache has too few batch rows for q");
++    TORCH_CHECK(k_.has_value() == v_.has_value(), "New key and value must be supplied together");
      TORCH_CHECK(batch_size > 0, "batch size must be positive");
 -    TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
 -    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
@@ -679,7 +708,15 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
  
      // causal=true is the same as causal=false in this case
      if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
-@@ -1582,7 +1608,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+@@ -1493,7 +1521,6 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+ 
+     at::Tensor k, v, k_padded, v_padded;
+     if (k_.has_value()) {
+-        TORCH_CHECK(v_.has_value(), "If key is supplied, value must also be passed in");
+         TORCH_CHECK(seqlens_k_.has_value(), "If key is supplied, seqlens_k must also be passed in");
+         TORCH_CHECK(seqlen_q <= seqlen_k, "If key is supplied, it must have seqlen <= the seqlen of the KV cache");
+         k = k_.value();
+@@ -1582,7 +1609,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
      at::Tensor softmax_lse_accum, out_accum;
      std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
          params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
@@ -688,7 +725,7 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
  
      if (paged_KV) {
          params.block_table = block_table.data_ptr<int>();
-@@ -1591,9 +1617,9 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+@@ -1591,9 +1618,9 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
      params.page_block_size = page_block_size;
  
  
@@ -700,7 +737,7 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
      // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
      // or paged KV cache
      if (seqlen_q == 0) {
-@@ -1627,7 +1653,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+@@ -1627,7 +1654,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
      m.doc() = "FlashAttention";
      m.def("fwd", &mha_fwd, "Forward pass");
      m.def("fwd_inference", &mha_fwd_inference, "Fast inference forward pass");
@@ -712,6 +749,78 @@ index 59148dd2f69ab9948793275ba93156c173a8cb10..22abf4beea880e7b65224dc349f0738b
      m.def("bwd", &mha_bwd, "Backward pass");
      m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
      m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index 92896e93d1a2636602652b7ae4558e465cc6deb7..a9a63ee801b16d71d983c9406f17a25fc4e797e2 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -116,13 +116,14 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         + (m_block_max - 1) * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
+     const index_t row_offset_dq = binfo.q_offset(params.dq_batch_stride, params.dq_row_stride, bidb)
+         + (m_block_max - 1) * kBlockM * params.dq_row_stride + bidh * params.dq_head_stride;
+-    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * params.h * params.d_rounded, params.h * params.d_rounded, bidb)
+-        + ((m_block_max - 1) * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : 128 * bidb)) * params.h * params.d_rounded + bidh * params.d_rounded
++    const index_t accum_row_stride = index_t(params.h) * params.d_rounded;
++    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * accum_row_stride, accum_row_stride, bidb)
++        + ((m_block_max - 1) * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : index_t(128) * bidb)) * accum_row_stride + index_t(bidh) * params.d_rounded
+         // If deterministic, each thread block will do atomicAdd to a different dQ_accum buffer.
+         + (!params.deterministic ? 0 : blockIdx.x * params.dq_accum_split_stride);
+-    const index_t row_offset_lse = (params.unpadded_lse? bidh * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb): (bidb * params.h + bidh) * params.seqlen_q) + (m_block_max - 1) * kBlockM;
++    const index_t row_offset_lse = (params.unpadded_lse? index_t(bidh) * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb): (index_t(bidb) * params.h + bidh) * params.seqlen_q) + (m_block_max - 1) * kBlockM;
+     // Regarding 128 * params.b see a comment in mha_varlen_bwd about padding of dq_accum and softmax_d
+-    const index_t row_offset_dpsum = (params.unpadded_lse? bidh * (params.total_q + 128 * params.b) + binfo.q_offset(params.seqlen_q_rounded, 1, bidb) + 128 * bidb: (bidb * params.h + bidh) * params.seqlen_q_rounded) + (m_block_max - 1) * kBlockM;
++    const index_t row_offset_dpsum = (params.unpadded_lse? bidh * (params.total_q + index_t(128) * params.b) + binfo.q_offset(index_t(params.seqlen_q_rounded), index_t(1), bidb) + index_t(128) * bidb: (index_t(bidb) * params.h + bidh) * params.seqlen_q_rounded) + (m_block_max - 1) * kBlockM;
+ 
+     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
+                             Shape<Int<kBlockM>, Int<kHeadDim>>{},
+diff --git a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+index c8e307417745962a9df235eeaef8147a35e1ae4d..e7299ef38415420375097b25f7cf6e2b8fe0691a 100644
+--- a/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_preprocess_kernel.h
+@@ -77,10 +77,11 @@ inline __device__ void compute_dot_do_o(const Params &params) {
+         + m_block * kBlockM * params.do_row_stride + bidh * params.do_head_stride;
+     const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb)
+         + m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
+-    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * params.h * params.d_rounded, params.h * params.d_rounded, bidb)
+-        + (m_block * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : 128 * bidb)) * params.h * params.d_rounded + bidh * params.d_rounded;
++    const index_t accum_row_stride = index_t(params.h) * params.d_rounded;
++    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * accum_row_stride, accum_row_stride, bidb)
++        + (m_block * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : index_t(128) * bidb)) * accum_row_stride + index_t(bidh) * params.d_rounded;
+     // Regarding 128 * params.b see a comment in mha_varlen_bwd about padding of dq_accum and softmax_d
+-    const index_t row_offset_dpsum = (params.unpadded_lse ? (bidh * (params.total_q + 128 * params.b) + binfo.q_offset(params.seqlen_q_rounded, 1, bidb) + 128 * bidb): (bidb * params.h + bidh) * params.seqlen_q_rounded) + m_block * kBlockM;
++    const index_t row_offset_dpsum = (params.unpadded_lse ? (bidh * (params.total_q + index_t(128) * params.b) + binfo.q_offset(index_t(params.seqlen_q_rounded), index_t(1), bidb) + index_t(128) * bidb): (index_t(bidb) * params.h + bidh) * params.seqlen_q_rounded) + m_block * kBlockM;
+ 
+     Tensor gdO = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.do_ptr) + row_offset_do),
+                              Shape<Int<kBlockM>, Int<kHeadDim>>{},
+@@ -157,7 +158,7 @@ inline __device__ void clear_dKVaccum(const Params &params) {
+     const BlockInfo binfo(params, bidb);
+     if (n_block * kBlockN >= binfo.actual_seqlen_k) return;
+ 
+-    const index_t row_offset_dkv_accum = ((bidb * params.h_k + bidh) * params.seqlen_k_rounded + n_block * kBlockN) * params.d_rounded;
++    const index_t row_offset_dkv_accum = ((index_t(bidb) * params.h_k + bidh) * params.seqlen_k_rounded + n_block * kBlockN) * params.d_rounded;
+ 
+     Tensor gdKaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.dk_accum_ptr) + row_offset_dkv_accum),
+                                   Shape<Int<kBlockN>, Int<kHeadDim>>{}, Stride<Int<kHeadDim>, _1>{});
+@@ -203,8 +204,9 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
+ 
+     const index_t row_offset_dq = binfo.q_offset(params.dq_batch_stride, params.dq_row_stride, bidb)
+         + m_block * kBlockM * params.dq_row_stride + bidh * params.dq_head_stride;
+-    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * params.h * params.d_rounded, params.h * params.d_rounded, bidb)
+-        + (m_block * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : 128 * bidb)) * params.h * params.d_rounded + bidh * params.d_rounded;
++    const index_t accum_row_stride = index_t(params.h) * params.d_rounded;
++    const index_t row_offset_dq_accum = binfo.q_offset(params.seqlen_q_rounded * accum_row_stride, accum_row_stride, bidb)
++        + (m_block * kBlockM + (params.cu_seqlens_q == nullptr ? 0 : index_t(128) * bidb)) * accum_row_stride + index_t(bidh) * params.d_rounded;
+ 
+     Tensor gdQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.dq_ptr) + row_offset_dq),
+                              Shape<Int<kBlockM>, Int<kHeadDim>>{},
+@@ -293,7 +295,7 @@ inline __device__ void convert_dKV(const Params &params) {
+         + n_block * kBlockN * params.dk_row_stride + bidh * params.dk_head_stride;
+     const index_t row_offset_dv = binfo.k_offset(params.dv_batch_stride, params.dv_row_stride, bidb)
+         + n_block * kBlockN * params.dv_row_stride + bidh * params.dv_head_stride;
+-    const index_t row_offset_dkv_accum = ((bidb * params.h_k + bidh) * params.seqlen_k_rounded
++    const index_t row_offset_dkv_accum = ((index_t(bidb) * params.h_k + bidh) * params.seqlen_k_rounded
+                                           + n_block * kBlockN) * params.d_rounded;
+ 
+     Tensor gdK = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.dk_ptr) + row_offset_dk),
 diff --git a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
 new file mode 100644
 index 0000000000000000000000000000000000000000..f78d09a8b60402e2e543323a79ee9c514d420a16

@@ -13,6 +13,7 @@ from flash_attn import (
     flash_attn_varlen_func,
     flash_attn_varlen_kvpacked_func,
     flash_attn_varlen_qkvpacked_func,
+    flash_attn_with_kvcache,
 )
 from flash_attn.bert_padding import (
     index_first_axis,
@@ -103,6 +104,55 @@ def test_ragged_qkv_and_empty_keys():
     q, k, v = packed.unbind(1)
     zeros = torch.zeros_like(cu)
     close(flash_attn_varlen_func(q, k[:0], v[:0], cu, zeros, 12, 0), torch.zeros_like(q))
+
+
+def test_kvcache_argument_checks():
+    q = torch.randn(2, 1, 4, 32, device="cuda", dtype=torch.float16)
+    cache = torch.randn(2, 16, 2, 32, device="cuda", dtype=q.dtype)
+    with pytest.raises(RuntimeError, match="too few batch rows"):
+        flash_attn_with_kvcache(q, cache[:1], cache[:1])
+    with pytest.raises(RuntimeError, match="supplied together"):
+        flash_attn_with_kvcache(q, cache, cache, v=cache[:, :1])
+    with pytest.raises(RuntimeError, match="num_splits"):
+        flash_attn_with_kvcache(q, cache, cache, num_splits=129)
+
+
+def test_ragged_gqa_backward_with_empty_row():
+    cu_q = torch.tensor([0, 1, 1, 2], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 7, 12, 21], device="cuda", dtype=torch.int32)
+    q = torch.randn(2, 4, 32, device="cuda", dtype=torch.float16, requires_grad=True)
+    k, v = (torch.randn(21, 2, 32, device="cuda", dtype=q.dtype, requires_grad=True) for _ in range(2))
+    out = flash_attn_varlen_func(q, k, v, cu_q, cu_k, 1, 9)
+    expected = torch.cat([reference(q[:1][None], k[:7][None], v[:7][None])[0],
+                          reference(q[1:][None], k[12:][None], v[12:][None])[0]])
+    upstream = torch.randn_like(out)
+    close(out, expected)
+    got = torch.autograd.grad(out, (q, k, v), upstream)
+    wanted = torch.autograd.grad(expected, (q, k, v), upstream.float())
+    for a, b in zip(got, wanted):
+        close(a, b)
+
+
+@pytest.mark.parametrize("batch,tokens", [(1, 128), (1, 384), (8, 400)])
+def test_specialized_vision_tiles(batch, tokens):
+    q, k, v = [torch.randn(batch, tokens, 4, 32, device="cuda", dtype=torch.float16) for _ in range(3)]
+    close(flash_attn_func(q, k, v), reference(q, k, v))
+
+
+def test_local_softcap_and_alibi_on_ragged_and_packed_inputs():
+    qkv = torch.randn(1, 17, 3, 2, 32, device="cuda", dtype=torch.float16)
+    q, k, v = (x.float().transpose(1, 2) for x in qkv.unbind(2))
+    slopes = torch.tensor([0.25, 0.5], device="cuda")
+    positions = torch.arange(17, device="cuda")
+    offset = positions[None, :] - positions[:, None]
+    scores = 2.0 * ((q @ k.transpose(-1, -2)) * (32 ** -0.5 / 2.0)).tanh()
+    scores = scores - slopes[:, None, None] * offset.abs()
+    probs = scores.masked_fill((offset < -2) | (offset > 1), -torch.inf).softmax(-1)
+    expected = (probs @ v).transpose(1, 2)
+    options = dict(softcap=2.0, window_size=(2, 1), alibi_slopes=slopes)
+    close(flash_attn_qkvpacked_func(qkv, **options), expected)
+    cu = torch.tensor([0, 17], device="cuda", dtype=torch.int32)
+    close(flash_attn_varlen_qkvpacked_func(qkv[0], cu, 17, **options), expected[0])
 
 
 def test_saved_dropout_state_and_compiler_metadata():
