@@ -1,0 +1,148 @@
+--- a/setup.py
++++ b/setup.py
+@@ -148,7 +148,7 @@
+ if IS_ROCM:
+     if not USE_TRITON_ROCM:
+         subprocess.run(["git", "submodule", "update", "--init", "csrc/composable_kernel"])
+-else:
++elif not (Path(this_dir) / "csrc/cutlass/include/cutlass/cutlass.h").is_file():
+     subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
+ 
+ if not SKIP_CUDA_BUILD and not IS_ROCM:
+@@ -193,91 +193,19 @@
+                 "csrc/flash_attn/flash_api.cpp",
+                 "csrc/flash_attn/src/flash_fwd_hdim32_fp16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_bf16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_hdim32_fp16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_bf16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_bwd_hdim32_fp16_sm80.cu",
+                 "csrc/flash_attn/src/flash_bwd_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_bf16_sm80.cu",
+                 "csrc/flash_attn/src/flash_bwd_hdim32_fp16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_bwd_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_bf16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim32_fp16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_bf16_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim32_fp16_causal_sm80.cu",
+                 "csrc/flash_attn/src/flash_fwd_split_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_bf16_causal_sm80.cu",
+             ],
+             extra_compile_args={
+-                "cxx": ["-O3", "-std=c++17"],
++                "cxx": ["/O2", "/std:c++17", "/Zc:preprocessor"] if sys.platform == "win32" else ["-O3", "-std=c++17"],
+                 "nvcc": append_nvcc_threads(
+                     [
+                         "-O3",
+@@ -300,6 +228,7 @@
+                         # "-DFLASHATTENTION_DISABLE_LOCAL",
+                     ]
+                     + cc_flag
++                    + (["-Xcompiler=/Zc:preprocessor"] if sys.platform == "win32" else [])
+                 ),
+             },
+             include_dirs=[
+--- a/csrc/flash_attn/src/static_switch.h
++++ b/csrc/flash_attn/src/static_switch.h
+@@ -87,28 +87,9 @@
+     }                                        \
+   }()
+ 
+-#define HEADDIM_SWITCH(HEADDIM, ...)   \
+-  [&] {                                    \
+-    if (HEADDIM <= 32) {                   \
+-      constexpr static int kHeadDim = 32;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 64) {            \
+-      constexpr static int kHeadDim = 64;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 96) {            \
+-      constexpr static int kHeadDim = 96;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 128) {           \
+-      constexpr static int kHeadDim = 128; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 160) {           \
+-      constexpr static int kHeadDim = 160; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 192) {           \
+-      constexpr static int kHeadDim = 192; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 256) {           \
+-      constexpr static int kHeadDim = 256; \
+-      return __VA_ARGS__();                \
+-    }                                      \
++#define HEADDIM_SWITCH(HEADDIM, ...) \
++  [&] { \
++    TORCH_CHECK((HEADDIM) == 32, "This YOLOv13 build supports head dimension 32 only."); \
++    constexpr static int kHeadDim = 32; \
++    return __VA_ARGS__(); \
+   }()
