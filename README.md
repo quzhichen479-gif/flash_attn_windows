@@ -1,43 +1,104 @@
 # flash_attn_windows
 
-面向 YOLOv13 的 FlashAttention 2.7.3 原生 Windows 构建。wheel 包含 Windows CUDA 扩展 `flash_attn_2_cuda.cp311-win_amd64.pyd`，原版 YOLOv13 可通过 `flash_attn.flash_attn_interface.flash_attn_func` 加载。
+面向 **Windows x64** 与 **NVIDIA Blackwell 消费级架构（`sm_120`，如 RTX 5070 Ti / RTX 5080 / RTX 5090）** 的 **FlashAttention 2.7.3** 原生优化构建。
 
-## 下载与兼容性
+本项目在原生 Windows CUDA 扩展 `flash_attn_2_cuda.cp311-win_amd64.pyd` 的基础上，系统修复了上游 v2.7.3 及早期移植版中存在的 **11 项功能与崩溃缺陷**，并针对 `sm_120` 架构（99 KB opt-in 共享内存）重构了前/反向 CUDA 内核配置与 C++ 零开销推理快路径，原生兼容 **YOLOv13**、**ViT**、**RT-DETR**、**Diffusion** 与主流 **LLM**（支持全部 `head_dim <= 256`）。
 
-[下载 Windows wheel](./flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32-cp311-cp311-win_amd64.whl) · [源码构建补丁](./flash-attn-v2.7.3-win-yolo32.patch)
+---
 
-| 项目 | 适用环境 |
+## 核心特性与优化亮点
+
+- **全维度原生支持（`head_dim <= 256`）**：完整版覆盖 `head_dim = 32 / 64 / 96 / 128 / 160 / 192 / 256` 及任意非 32 倍数维度（如 `12 / 16 / 24 / 28 / 48 / 80 / 224`），同时提供 13.2 MB 轻量版专为 YOLOv13（`head_dim <= 32`）打造。
+- **零开销 C++ 推理快路径（`fwd_inference`）**：无梯度推理自动跳过 `torch.autograd.Function` 与 `torch.ops` Python↔C++ 双重调度开销，免除 `softmax_lse` / `p` / `rng_state` 三项冗余 CUDA 分配及 `gLSE` 全局写回（完整保留 `torch.compile` 与训练反向兼容性），小 batch 推理较初版提速最高 **5.99x**。
+- **`sm_120` 零溢出高占用率内核**：
+  - `head_dim=32` 前向改用 `64×64, 4 warps, Is_Q_in_regs + Share_Q_K_smem`：寄存器从 `232–255`（最高 1360 B 栈溢出）降至 **`92–128`（0 溢出）**，SMEM 从 24 KB 降至 **8 KB**（4–5 CTAs/SM），且完美整除 YOLOv13 P3 `N=1600`。
+  - `head_dim=32` 反向改用 `64×64, 8 warps, V_in_smem`：寄存器从 `255 + 40..288 B` 栈溢出降至 **`125–128`（0 溢出）**，SMEM 从 96 KB 降至 **36 KB**（2 CTAs/SM），训练前+反向提速 **1.39x–1.93x**。
+  - `head_dim=64 / 96 / 128 / 160` 修正 `sm_120` 共享内存识别逻辑，`head_dim=128` 采用 `64×64`（2 CTAs/SM）较上游误选配置提速 **1.56x–1.59x**。
+- **11 项关键 Bug 修复**：修复 `bwd`/`varlen_bwd` 传 `rng_state=None` 的 `0xC0000005` 段错误与设备端非法访存、`mha_fwd_kvcache` GQA+`out_` 形状错误、`seqlen_q=0` / `seqlen_k=0` 启动崩溃与空张量步长错误、`hardware_info.h` 遇错 `exit(1)` 强杀进程、Split-KV 合并越界写与误触发、`hdim=256` dropout 反向静默垃圾梯度、中文 Windows MSVC `UnicodeDecodeError` 以及无 `einops` 时的 `bert_padding` 导入失败。
+- **体积压缩与前向兼容**：启用 CUDA 13.3 `--compress-mode=size` 压缩 fatbin（YOLOv13 轻量版 `.pyd` 从 49.9 MB 缩减至 **14.2 MB**），并内嵌 `compute_120` PTX 提供 `sm_12x` 前向兼容。
+
+完整技术审计与调优细节见 [OPTIMIZATION_REPORT.md](./OPTIMIZATION_REPORT.md)。
+
+---
+
+## 下载与版本选择
+
+推荐优先从 [Releases (`v2.7.3-win-sm120-opt`)](https://github.com/quzhichen479-gif/flash_attn_windows/releases/tag/v2.7.3-win-sm120-opt) 下载预编译 wheel：
+
+| 版本 | 适用场景 | 体积 | 下载链接 | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| **完整通用版 (`sm120.opt`)** | **推荐**：YOLOv13、ViT、RT-DETR、Diffusion、LLM（全部 `head_dim <= 256`） | 202.8 MB | [GitHub Release 下载](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt/flash_attn-2.7.3+cu130.torch2.11.sm120.opt-cp311-cp311-win_amd64.whl) | `14149619A28589A39C1DEBAACC262A8CFDDC63C6C28DD8CC15D82C0BCEEBBB27` |
+| **YOLOv13 轻量优化版 (`sm120.yolo32opt`)** | YOLOv13 专用（`head_dim <= 32`，含 `12/16/24/28/32`，极小体积） | 13.2 MB | [仓库直链](./flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32opt-cp311-cp311-win_amd64.whl) · [Release](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt/flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32opt-cp311-cp311-win_amd64.whl) | `3C5BE4193D1387C26CFDC0632279010FEC262DE81F98144DA237A9D56C341154` |
+| 统一源码补丁 & 一键脚本 | 从源码自定义构建 | 92 KB | [优化补丁](./flash-attn-v2.7.3-win-sm120-opt.patch) · [构建脚本](./build_win_sm120.ps1) | `4D088DFB7F720315230A0CFD5356C7ABBE7654653AC3CF964D379354A837AAC5` |
+| 初版归档 (`sm120.yolo32`, Legacy) | 仅作历史对照（仅 `head_dim == 32`） | 13.4 MB | [旧版 wheel](./flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32-cp311-cp311-win_amd64.whl) · [旧补丁](./flash-attn-v2.7.3-win-yolo32.patch) | `30002068D37C65622F11FB177A67680C9AF48DC209D4E60F7A49250BDA04FF48` |
+
+### 环境兼容性
+
+| 项目 | 要求 |
 | --- | --- |
-| 系统与 Python | Windows x64，CPython 3.11 |
+| 操作系统与 Python | Windows x64，CPython 3.11 |
 | PyTorch | `2.11.0+cu130` |
-| GPU | NVIDIA `sm_120`，已在 RTX 5070 Ti 上验证 |
-| 注意力头维度 | `head_dim=32`，包含 FP16 和 BF16 的前向与反向内核 |
+| GPU 架构 | NVIDIA Blackwell 消费级 `sm_120`（含 `compute_120` PTX），已在 **RTX 5070 Ti** 上完成全量验证 |
+| 精度与算子 | FP16 / BF16 前向、推理快路径、反向、Varlen、KV-Cache、GQA/MQA、Causal、Local Window、Softcap、ALiBi、Deterministic Bwd、`torch.compile` |
 
-wheel 的 SHA-256 为 `30002068d37c65622f11fb177a67680c9af48dc209d4e60f7a49250bda04ff48`。
+---
+
+## 性能实测（RTX 5070 Ti `sm_120`，FP16）
+
+以下为多轮交替 A/B 实测最小值（40/40 项全维度数值精度与边界回归测试 0 失败，FP16 前向最大误差 `<= 0.00049`，反向梯度误差 `<= 0.00083`）：
+
+| 测试场景 | 初版 `yolo32` | 优化版 `sm120.opt` | 相对初版 | 相对 PyTorch SDPA | 相对 YOLOv13 手写 $O(N^2)$ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 推理 Small B1 `(1, 128, 2, 32)` (Event) | 49.2 μs | **8.2 μs** | **5.99x** | 1.00x（CUPTI 核 **2.46x**） | **23.3x** |
+| 推理 YOLOv13 P4 B1 `(1, 400, 8, 32)` (Event / CUPTI) | 56.1 / 7.6 μs | **22.1 / 5.3 μs** | **2.53x / 1.43x** | **3.31x** (CUPTI) | **40.1x**（核级 **~187x**） |
+| 推理 YOLOv13 P4 B32 `(32, 400, 8, 32)` (CUPTI) | 96.0 μs | **74.7 μs** | **1.29x** | **2.87x** | **18.0x** |
+| 推理 YOLOv13 P3 B16 `(64, 1600, 4, 32)` (Event) | 987.5 μs | **905.2 μs** | **1.09x** | **3.05x** | **~99.3x**（手写 89.9 ms） |
+| 推理 ViT `(8, 1024, 8, 64)` (Event) | 崩溃不支持 | **189.8 μs** | 不可用→可用 | **2.05x** | **11.7x** |
+| 推理 LLM `(4, 2048, 8, 128)` (Event) | 崩溃不支持 | **746.4 μs** | 不可用→可用 | **2.51x** | **6.4x** |
+| 推理 LLM `(2, 4096, 8, 128)` (Event) | 崩溃不支持 | **1486.6 μs** | 不可用→可用 | **2.48x** | **8.7x** |
+| 训练前+反向 P4 B32 `(32, 400, 8, 32)` (Event) | 511.0 μs | **309.6 μs** | **1.65x** | — | — |
+| 训练前+反向 P3 B16 `(64, 1600, 4, 32)` (Event) | 6517.7 μs | **3378.3 μs** | **1.93x** | — | — |
+| 训练前+反向 Long `(4, 4096, 8, 32)` (Event) | 4147.6 μs | **2987.1 μs** | **1.39x** | — | — |
+
+---
 
 ## 安装与验证
 
-在已有匹配 PyTorch 的 Python 环境中，进入 wheel 所在目录并运行以下命令。
+### 1. 安装 wheel
+
+在已安装匹配 PyTorch（`2.11.0+cu130`）的 Python 3.11 环境中执行：
 
 ```powershell
-python -m pip install --no-deps ".\flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32-cp311-cp311-win_amd64.whl"
+# 完整通用版（支持 head_dim <= 256）
+python -m pip install --no-deps --force-reinstall ".\flash_attn-2.7.3+cu130.torch2.11.sm120.opt-cp311-cp311-win_amd64.whl"
+
+# 或 YOLOv13 轻量版（支持 head_dim <= 32）
+python -m pip install --no-deps --force-reinstall ".\flash_attn-2.7.3+cu130.torch2.11.sm120.yolo32opt-cp311-cp311-win_amd64.whl"
 ```
 
-运行以下 Python 代码检查原生扩展导入和 GPU 前向。
+### 2. 基础前向与反向验证
 
 ```python
 import torch
 from flash_attn.flash_attn_interface import flash_attn_func
 
-assert torch.cuda.get_device_capability() == (12, 0)
-q = torch.randn(1, 128, 2, 32, device="cuda", dtype=torch.float16)
-out = flash_attn_func(q, q, q)
-torch.cuda.synchronize()
-assert out.shape == q.shape and torch.isfinite(out).all()
-print(out.shape, out.dtype, torch.cuda.get_device_name())
+print("GPU:", torch.cuda.get_device_name(), "CC:", torch.cuda.get_device_capability())
+
+# 完整版可测试 head_dim=32/64/128/256；轻量版请使用 head_dim <= 32
+for d in (32, 64, 128):
+    q = torch.randn(2, 256, 4, d, device="cuda", dtype=torch.float16, requires_grad=True)
+    with torch.no_grad():
+        out_inf = flash_attn_func(q, q, q)  # 自动走零开销 C++ fwd_inference 快路径
+    out_tr = flash_attn_func(q, q, q)
+    out_tr.sum().backward()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_inf).all() and torch.isfinite(q.grad).all()
+    print(f"head_dim={d} OK:", out_inf.shape, out_inf.dtype)
 ```
 
-使用本地 `yolov13n.pt` 和示例图，在原版 YOLOv13 仓库的根目录验证模型调用。
+### 3. YOLOv13 集成验证
+
+在原版 YOLOv13 仓库根目录执行：
 
 ```python
 from ultralytics import YOLO
@@ -48,44 +109,32 @@ model = YOLO("yolov13n.pt")
 model.predict("ultralytics/assets/bus.jpg", device=0, imgsz=640, save=False)
 ```
 
-在 RTX 5070 Ti 上，原版 YOLOv13n 对示例图检出了 5 人和 1 辆公交车。Profiler 记录到 `flash_attn::_flash_attn_forward`。独立的 FP16 和 BF16 张量测试也通过了与显式 FP32 注意力参考的前向及梯度对照。
+---
 
-## 从源码重建
+## 从源码一键重建
 
-构建使用 Visual Studio 2022 Build Tools（MSVC 19.44）、CUDA Toolkit 13.3、Python 3.11 和 PyTorch `2.11.0+cu130`。在 VS 2022 的 x64 Developer PowerShell 中激活目标 Python 环境，确认 `cl`、`nvcc` 和 `ninja` 已在 `PATH` 中，Python 环境中已有 `setuptools`、`wheel` 和 `packaging`。
+构建依赖：Visual Studio 2022 Build Tools（MSVC 19.44+）、CUDA Toolkit 13.3（或 >=12.8）、Python 3.11、PyTorch `2.11.0+cu130`、`ninja`、`setuptools`、`wheel`、`packaging`。
 
-从本仓库根目录执行以下命令。FlashAttention 固定于 `89c5a7dd4e6a8644575bd0c04a286f48c42763ec`，CUTLASS 由上游子模块固定于 `c506e16788cb08416a4a57e11a9067beeee29420`。 [FlashAttention v2.7.3](https://github.com/Dao-AILab/flash-attention/tree/v2.7.3)
+上游版本固定为 [FlashAttention v2.7.3](https://github.com/Dao-AILab/flash-attention/tree/v2.7.3) (`89c5a7dd4e6a8644575bd0c04a286f48c42763ec`) 及 CUTLASS 子模块 (`c506e16788cb08416a4a57e11a9067beeee29420`)。
+
+使用仓库内置脚本 [build_win_sm120.ps1](./build_win_sm120.ps1)（自动探测 VS 2022 `vcvars64.bat`，无需手动打中文编码补丁）：
 
 ```powershell
-$patchFile = (Resolve-Path ".\flash-attn-v2.7.3-win-yolo32.patch").Path
-git clone --depth 1 --branch v2.7.3 --recurse-submodules=csrc/cutlass --shallow-submodules https://github.com/Dao-AILab/flash-attention.git flash-attention-src
-if ($LASTEXITCODE -ne 0) { throw "FlashAttention 源码克隆失败" }
-Set-Location flash-attention-src
-git apply $patchFile
-if ($LASTEXITCODE -ne 0) { throw "FlashAttention 补丁应用失败" }
+# 构建完整版（head_dim = 32..256）
+.\build_win_sm120.ps1 -PythonExe "python" -MaxJobs 4
 
-$env:DISTUTILS_USE_SDK = "1"
-$env:FLASH_ATTENTION_FORCE_BUILD = "TRUE"
-$env:FLASH_ATTN_CUDA_ARCHS = "120"
-$env:TORCH_CUDA_ARCH_LIST = "12.0"
-$env:FLASH_ATTN_LOCAL_VERSION = "cu130.torch2.11.sm120.yolo32"
-$env:MAX_JOBS = "1"
-$env:NVCC_THREADS = "1"
-
-@'
-import runpy
-import sys
-from torch.utils import cpp_extension
-
-# Preserve version detection with localized MSVC output on Windows.
-cpp_extension.SUBPROCESS_DECODE_ARGS = ("utf-8", "replace")
-sys.argv = ["setup.py", "bdist_wheel", "--dist-dir", "dist"]
-runpy.run_path("setup.py", run_name="__main__")
-'@ | python -u -
+# 构建 YOLOv13 轻量版（head_dim <= 32，约 2–4 分钟）
+.\build_win_sm120.ps1 -PythonExe "python" -HeadDims "32" -LocalVersion "cu130.torch2.11.sm120.yolo32opt" -MaxJobs 4
 ```
 
-构建产物位于 `flash-attention-src/dist/`。补丁为 CUDA 13.3 启用了 MSVC 标准预处理器，并将编译范围限定在 `head_dim=32`。
+可选环境变量（直接运行 `python setup.py bdist_wheel` 时生效）：
+- `FLASH_ATTN_HEAD_DIMS`：按分号指定编译维度，如 `"32"` 或 `"32;64;128"`（默认全部 7 档 `32..256`）
+- `FLASH_ATTN_CUDA_ARCHS`：目标算力，如 `"120"`
+- `FLASH_ATTN_INCLUDE_PTX`：设为 `"1"`（默认）嵌入 `compute_120` PTX；设为 `"0"` 仅编译 `sm_120` cubin
+- `MAX_JOBS` / `NVCC_THREADS`：控制并行编译任务数（建议 32 GB 内存机器设 `MAX_JOBS=4..5, NVCC_THREADS=1`）
+
+---
 
 ## 许可证
 
-本仓库采用 [MIT 许可证](./LICENSE)。wheel 中的 FlashAttention 及补丁涉及的上游源码遵循 FlashAttention 的 [BSD 3-Clause 许可证](./licenses/flash-attention/LICENSE)，上游贡献者名单见 [AUTHORS](./licenses/flash-attention/AUTHORS)。
+本仓库的补丁、脚本与文档采用 [MIT 许可证](./LICENSE)。预编译 wheel 中的 FlashAttention 及相关上游源码遵循 FlashAttention 的 [BSD 3-Clause 许可证](./licenses/flash-attention/LICENSE)，上游贡献者名单见 [AUTHORS](./licenses/flash-attention/AUTHORS)。

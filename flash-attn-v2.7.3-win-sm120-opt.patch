@@ -1,0 +1,1725 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 240ab26..59148dd 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -260,34 +260,28 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split
+ // of the best efficiency.
+ inline int num_splits_heuristic(int batch_nheads_mblocks, int num_SMs, int num_n_blocks, int max_splits) {
+     // If we have enough to almost fill the SMs, then just use 1 split
+-    if (batch_nheads_mblocks >= 0.8f * num_SMs) { return 1; }
+-    max_splits = std::min({max_splits, num_SMs, num_n_blocks});
++    if (batch_nheads_mblocks >= 0.8f * num_SMs || num_n_blocks <= 1) { return 1; }
++    max_splits = std::min({max_splits, num_SMs, num_n_blocks, 128});
++    if (max_splits <= 1) { return 1; }
+     float max_efficiency = 0.f;
+-    std::vector<float> efficiency;
+-    efficiency.reserve(max_splits);
++    float efficiency[128];
+     auto ceildiv = [](int a, int b) { return (a + b - 1) / b; };
+-    // Some splits are not eligible. For example, if we have 64 blocks and choose 11 splits,
+-    // we'll have 6 * 10 + 4 blocks. If we choose 12 splits, we'll have 6 * 11 + (-2) blocks
+-    // (i.e. it's 11 splits anyway).
+-    // So we check if the number of blocks per split is the same as the previous num_splits.
+     auto is_split_eligible = [&ceildiv, &num_n_blocks](int num_splits) {
+         return num_splits == 1 || ceildiv(num_n_blocks, num_splits) != ceildiv(num_n_blocks, num_splits - 1);
+     };
+     for (int num_splits = 1; num_splits <= max_splits; num_splits++) {
+         if (!is_split_eligible(num_splits)) {
+-            efficiency.push_back(0.f);
++            efficiency[num_splits - 1] = 0.f;
+         } else {
+             float n_waves = float(batch_nheads_mblocks * num_splits) / num_SMs;
+-            float eff = n_waves / ceil(n_waves);
+-            // printf("num_splits = %d, eff = %f\n", num_splits, eff);
++            float eff = n_waves / std::ceil(n_waves);
+             if (eff > max_efficiency) { max_efficiency = eff; }
+-            efficiency.push_back(eff);
++            efficiency[num_splits - 1] = eff;
+         }
+     }
+     for (int num_splits = 1; num_splits <= max_splits; num_splits++) {
+         if (!is_split_eligible(num_splits)) { continue; }
+-        if (efficiency[num_splits - 1] >= 0.85 * max_efficiency) {
+-            // printf("num_splits chosen = %d\n", num_splits);
++        if (efficiency[num_splits - 1] >= 0.85f * max_efficiency) {
+             return num_splits;
+         }
+     }
+@@ -302,8 +296,6 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+     // This needs to match with run_mha_fwd_splitkv_dispatch
+     const int block_n = head_size <= 64 ? 256 : (head_size <= 128 ? 128 : 64);
+     const int num_n_blocks = (max_seqlen_k + block_n - 1) / block_n;
+-    // Technically kBlockM = 64 only for the splitKV kernels, not the standard kernel.
+-    // In any case we don't expect seqlen_q to be larger than 64 for inference.
+     const int num_m_blocks = (max_seqlen_q + 64 - 1) / 64;
+     params.num_splits = num_splits;
+     at::Tensor softmax_lse_accum;
+@@ -311,8 +303,15 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params,
+ 
+     if (p_dropout == 0.0f) {  // SplitKV is not implemented for dropout
+         if (num_splits < 1) {
+-            // We multiply number of SMs by 2 to hard-code the fact that we're using 128 threads per block.
+-            params.num_splits = num_splits_heuristic(batch_size * num_heads * num_m_blocks, num_sm * 2, num_n_blocks, 128);
++            const bool is_kvcache_path = params.knew_ptr != nullptr || params.block_table != nullptr || params.cache_batch_idx != nullptr;
++            // Avoid expensive 2-pass Split-KV (FP32 workspace + combine kernel) on medium self-attention
++            // shapes like seqlen_q=400, seqlen_k=400 where single-pass 64x64 is significantly faster.
++            if (!is_kvcache_path && max_seqlen_q > 64 && max_seqlen_k < 1024) {
++                params.num_splits = 1;
++            } else {
++                // We multiply number of SMs by 2 to hard-code the fact that we're using 128 threads per block.
++                params.num_splits = num_splits_heuristic(batch_size * num_heads * num_m_blocks, num_sm * 2, num_n_blocks, 128);
++            }
+         }
+         if (params.num_splits > 1) {
+             softmax_lse_accum = torch::empty({params.num_splits, batch_size, num_heads, max_seqlen_q}, opts.dtype(at::kFloat));
+@@ -375,9 +374,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+ 
+     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+ 
+-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(q.numel() == 0 || q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(k.numel() == 0 || k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(v.numel() == 0 || v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+ 
+     const auto sizes = q.sizes();
+ 
+@@ -420,7 +419,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+         out = out_.value();
+         TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+         CHECK_DEVICE(out);
+-        TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
++        TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
+         CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size);
+         if (seqlenq_ngroups_swapped) {
+             out = out.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2);
+@@ -469,30 +468,33 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+ 
+     // Keep references to these tensors to extend their lifetime
+     at::Tensor softmax_lse_accum, out_accum;
+-    std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+-        params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
+-        head_size_rounded, p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
+-
+-    // number of times random will be generated per thread, to offset philox counter in thc random
+-    // state
+-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+-    int64_t counter_offset = params.b * params.h * 32;
+-    auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+-    auto rng_state = torch::empty({2}, options.dtype(torch::kInt64));
+-    // Forward kernel will populate memory with the seed and offset.
+-    params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
++    if (seqlen_q > 0 && seqlen_k > 0) {
++        std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
++            params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
++            head_size_rounded, p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
++    }
+ 
+-    if (p_dropout > 0.0)  {
++    at::Tensor rng_state;
++    if (p_dropout > 0.0f) {
++        int64_t counter_offset = params.b * params.h * 32;
++        rng_state = torch::empty({2}, opts.dtype(at::kLong));
++        // Forward kernel will populate memory with the seed and offset.
++        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+         auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+             gen_, at::cuda::detail::getDefaultCUDAGenerator());
+         // See Note [Acquire lock when using random generators]
+         std::lock_guard<std::mutex> lock(gen->mutex_);
+         params.philox_args = gen->philox_cuda_state(counter_offset);
++    } else {
++        rng_state = torch::empty({0}, opts.dtype(at::kLong));
++        params.rng_state = nullptr;
+     }
+ 
+     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
+ 
+-    if (seqlen_k > 0) {
++    if (seqlen_q == 0) {
++        // Nothing to compute; return empty output/lse without launching a 0-block grid.
++    } else if (seqlen_k > 0) {
+         auto stream = at::cuda::getCurrentCUDAStream().stream();
+         run_mha_fwd(params, stream);
+     } else {
+@@ -509,6 +511,127 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     return {out, softmax_lse, p, rng_state};
+ }
+ 
++// Fast inference-only forward path: skips softmax_lse, p, and rng_state allocations/writes,
++// handles contiguous last dim & head_dim padding inline, and returns out directly.
++at::Tensor
++mha_fwd_inference(const at::Tensor &q_in,
++                  const at::Tensor &k_in,
++                  const at::Tensor &v_in,
++                  c10::optional<at::Tensor> &alibi_slopes_,
++                  const float softmax_scale,
++                  bool is_causal,
++                  int window_size_left,
++                  int window_size_right,
++                  const float softcap) {
++
++    at::cuda::CUDAGuard device_guard{q_in.device()};
++    const int dev_idx = q_in.device().has_index() ? static_cast<int>(q_in.device().index()) : get_current_device();
++    const auto& dev_info = get_device_info(dev_idx);
++    TORCH_CHECK(dev_info.cc_major >= 8, "FlashAttention only supports Ampere GPUs or newer.");
++
++    auto q_dtype = q_in.dtype();
++    TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
++                "FlashAttention only support fp16 and bf16 data type");
++    TORCH_CHECK(k_in.dtype() == q_dtype, "query and key must have the same dtype");
++    TORCH_CHECK(v_in.dtype() == q_dtype, "query and value must have the same dtype");
++    CHECK_DEVICE(q_in); CHECK_DEVICE(k_in); CHECK_DEVICE(v_in);
++
++    at::Tensor q = (q_in.numel() == 0 || q_in.stride(-1) == 1) ? q_in : q_in.contiguous();
++    at::Tensor k = (k_in.numel() == 0 || k_in.stride(-1) == 1) ? k_in : k_in.contiguous();
++    at::Tensor v = (v_in.numel() == 0 || v_in.stride(-1) == 1) ? v_in : v_in.contiguous();
++
++    const auto sizes = q.sizes();
++    TORCH_CHECK(sizes.size() == 4, "q must be a 4D tensor (batch, seqlen, nheads, headdim)");
++    const int batch_size = sizes[0];
++    int seqlen_q = sizes[1];
++    int num_heads = sizes[2];
++    const int head_size_og = sizes[3];
++    const int seqlen_k = k.size(1);
++    const int num_heads_k = k.size(2);
++    TORCH_CHECK(batch_size > 0, "batch size must be positive");
++    TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
++    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++    CHECK_SHAPE(k, batch_size, seqlen_k, num_heads_k, head_size_og);
++    CHECK_SHAPE(v, batch_size, seqlen_k, num_heads_k, head_size_og);
++
++    if (seqlen_q == 0) {
++        return torch::empty_like(q);
++    }
++    if (seqlen_k == 0) {
++        return torch::zeros_like(q);
++    }
++
++    const bool need_pad = (head_size_og % 8 != 0);
++    if (need_pad) {
++        const int pad_size = 8 - (head_size_og % 8);
++        q = torch::nn::functional::pad(q, torch::nn::functional::PadFuncOptions({0, pad_size}));
++        k = torch::nn::functional::pad(k, torch::nn::functional::PadFuncOptions({0, pad_size}));
++        v = torch::nn::functional::pad(v, torch::nn::functional::PadFuncOptions({0, pad_size}));
++    }
++    const int head_size = q.size(3);
++
++    if (window_size_left >= seqlen_k) { window_size_left = -1; }
++    if (window_size_right >= seqlen_k) { window_size_right = -1; }
++    if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
++    if (is_causal) { window_size_right = 0; }
++
++    const bool seqlenq_ngroups_swapped =
++        seqlen_q == 1 && num_heads > num_heads_k &&
++        window_size_left < 0 && window_size_right < 0 &&
++        !alibi_slopes_.has_value();
++    const int ngroups = num_heads / num_heads_k;
++    if (seqlenq_ngroups_swapped) {
++        q = q.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2);
++        seqlen_q = ngroups;
++        num_heads = num_heads_k;
++    }
++
++    at::Tensor out = torch::empty_like(q);
++
++    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
++    const int head_size_rounded = head_size <= 192 ? round_multiple(head_size, 32) : 256;
++    const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
++    const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
++
++    Flash_fwd_params params;
++    set_params_fprop(params,
++                     batch_size,
++                     seqlen_q, seqlen_k,
++                     seqlen_q_rounded, seqlen_k_rounded,
++                     num_heads, num_heads_k,
++                     head_size, head_size_rounded,
++                     q, k, v, out,
++                     /*cu_seqlens_q_d=*/nullptr,
++                     /*cu_seqlens_k_d=*/nullptr,
++                     /*seqused_k=*/nullptr,
++                     /*p_d=*/nullptr,
++                     /*softmax_lse_d=*/nullptr,
++                     /*p_dropout=*/0.0f,
++                     softmax_scale,
++                     window_size_left,
++                     window_size_right,
++                     softcap,
++                     seqlenq_ngroups_swapped);
++
++    at::Tensor softmax_lse_accum, out_accum;
++    std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
++        params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
++        head_size_rounded, /*p_dropout=*/0.0f, /*num_splits=*/0, dev_info.num_sm, q.options());
++
++    set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
++
++    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    run_mha_fwd(params, stream);
++
++    if (seqlenq_ngroups_swapped) {
++        out = out.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
++    }
++    if (need_pad) {
++        out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
++    }
++    return out;
++}
++
+ std::vector<at::Tensor>
+ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
+                const at::Tensor &k,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
+@@ -560,9 +683,9 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         TORCH_CHECK(block_table.stride(-1) == 1, "block_table must have contiguous last dimension");
+     }
+ 
+-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(q.numel() == 0 || q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(k.numel() == 0 || k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(v.numel() == 0 || v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+     CHECK_CONTIGUOUS(cu_seqlens_q);
+     CHECK_CONTIGUOUS(cu_seqlens_k);
+ 
+@@ -632,7 +755,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         out = out_.value();
+         TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+         CHECK_DEVICE(out);
+-        TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
++        TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
+         CHECK_SHAPE(out, sizes[0], sizes[1], head_size);
+         if (seqlenq_ngroups_swapped) {
+             out = out.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2).reshape({batch_size * ngroups, num_heads_k, head_size});
+@@ -713,26 +836,27 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+         params.leftpad_k = static_cast<int *>(leftpad_k.data_ptr());
+     }
+ 
+-    // number of times random will be generated per thread, to offset philox counter in thc random
+-    // state
+-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+-    int64_t counter_offset = params.b * params.h * 32;
+-    auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+-    auto rng_state = torch::empty({2}, options.dtype(torch::kInt64));
+-    // Forward kernel will populate memory with the seed and offset.
+-    params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+-
+-    if (p_dropout > 0.0)  {
++    at::Tensor rng_state;
++    if (p_dropout > 0.0f) {
++        int64_t counter_offset = params.b * params.h * 32;
++        rng_state = torch::empty({2}, opts.dtype(at::kLong));
++        // Forward kernel will populate memory with the seed and offset.
++        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+         auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+             gen_, at::cuda::detail::getDefaultCUDAGenerator());
+         // See Note [Acquire lock when using random generators]
+         std::lock_guard<std::mutex> lock(gen->mutex_);
+         params.philox_args = gen->philox_cuda_state(counter_offset);
++    } else {
++        rng_state = torch::empty({0}, opts.dtype(at::kLong));
++        params.rng_state = nullptr;
+     }
+ 
+     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
+ 
+-    if (max_seqlen_k > 0) {
++    if (max_seqlen_q == 0 || total_q == 0) {
++        // Nothing to compute; return empty outputs without launching a 0-block grid.
++    } else if (max_seqlen_k > 0) {
+         auto stream = at::cuda::getCurrentCUDAStream().stream();
+         run_mha_fwd(params, stream, paged_KV);
+     } else {
+@@ -809,11 +933,11 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
+ 
+-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
+-    TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
++    TORCH_CHECK(q.numel() == 0 || q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(k.numel() == 0 || k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(v.numel() == 0 || v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "out tensor must have contiguous last dimension");
++    TORCH_CHECK(dout.numel() == 0 || dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+ 
+     const auto sizes = q.sizes();
+ 
+@@ -849,7 +973,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+         dq = dq_.value();
+         TORCH_CHECK(dq.dtype() == q_dtype, "dq must have the same dtype as q");
+         CHECK_DEVICE(dq);
+-        TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
++        TORCH_CHECK(dq.numel() == 0 || dq.stride(-1) == 1, "dq must have contiguous last dimension");
+         CHECK_SHAPE(dq, batch_size, seqlen_q, num_heads, head_size);
+     } else {
+         dq = torch::empty_like(q);
+@@ -858,7 +982,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+         dk = dk_.value();
+         TORCH_CHECK(dk.dtype() == q_dtype, "dk must have the same dtype as q");
+         CHECK_DEVICE(dk);
+-        TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
++        TORCH_CHECK(dk.numel() == 0 || dk.stride(-1) == 1, "dk must have contiguous last dimension");
+         CHECK_SHAPE(dk, batch_size, seqlen_k, num_heads_k, head_size);
+     } else {
+         dk = torch::empty_like(k);
+@@ -867,7 +991,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+         dv = dv_.value();
+         TORCH_CHECK(dv.dtype() == q_dtype, "dv must have the same dtype as q");
+         CHECK_DEVICE(dv);
+-        TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
++        TORCH_CHECK(dv.numel() == 0 || dv.stride(-1) == 1, "dv must have contiguous last dimension");
+         CHECK_SHAPE(dv, batch_size, seqlen_k, num_heads_k, head_size);
+     } else {
+         dv = torch::empty_like(v);
+@@ -937,23 +1061,31 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+     int64_t counter_offset = params.b * params.h * 32;
+ 
+-    if ( rng_state.has_value() ) {
++    at::Tensor rng_state_buf;
++    if (rng_state.has_value() && rng_state.value().numel() >= 2) {
+         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
+-    } else if( is_dropout ) {
++    } else if (is_dropout) {
+         // See Note [Acquire lock when using random generators]
+         std::lock_guard<std::mutex> lock(gen->mutex_);
+         params.philox_args = gen->philox_cuda_state(counter_offset);
+         auto seeds = at::cuda::philox::unpack(params.philox_args);
+-        params.rng_state[0] = std::get<0>(seeds);
+-        params.rng_state[1] = std::get<1>(seeds);
++        auto cpu_rng = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
++        auto *cpu_ptr = reinterpret_cast<uint64_t*>(cpu_rng.data_ptr());
++        cpu_ptr[0] = std::get<0>(seeds);
++        cpu_ptr[1] = std::get<1>(seeds);
++        rng_state_buf = cpu_rng.to(q.device());
++        params.rng_state = reinterpret_cast<uint64_t*>(rng_state_buf.data_ptr());
++    } else {
++        params.rng_state = nullptr;
+     }
+ 
+     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
+ 
+-    if (seqlen_q > 0) {
++    if (seqlen_q > 0 && seqlen_k > 0) {
+         launch(params, stream);
+     } else {
+-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
++        // If seqlen_q == 0 or seqlen_k == 0, avoid launching a 0-block CUDA grid and zero outputs.
++        dq.zero_();
+         dk_expanded.zero_();
+         dv_expanded.zero_();
+         softmax_d.zero_();
+@@ -1023,11 +1155,11 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
+     CHECK_DEVICE(cu_seqlens_q); CHECK_DEVICE(cu_seqlens_k);
+ 
+-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+-    TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
+-    TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
++    TORCH_CHECK(q.numel() == 0 || q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(k.numel() == 0 || k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(v.numel() == 0 || v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
++    TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "out tensor must have contiguous last dimension");
++    TORCH_CHECK(dout.numel() == 0 || dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+     CHECK_CONTIGUOUS(cu_seqlens_q);
+     CHECK_CONTIGUOUS(cu_seqlens_k);
+ 
+@@ -1066,7 +1198,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+         dq = dq_.value();
+         TORCH_CHECK(dq.dtype() == q_dtype, "dq must have the same dtype as q");
+         CHECK_DEVICE(dq);
+-        TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
++        TORCH_CHECK(dq.numel() == 0 || dq.stride(-1) == 1, "dq must have contiguous last dimension");
+         CHECK_SHAPE(dq, total_q, num_heads, head_size);
+     } else {
+         dq = torch::empty_like(q);
+@@ -1075,7 +1207,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+         dk = dk_.value();
+         TORCH_CHECK(dk.dtype() == q_dtype, "dk must have the same dtype as q");
+         CHECK_DEVICE(dk);
+-        TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
++        TORCH_CHECK(dk.numel() == 0 || dk.stride(-1) == 1, "dk must have contiguous last dimension");
+         CHECK_SHAPE(dk, total_k, num_heads_k, head_size);
+     } else {
+         dk = torch::empty_like(k);
+@@ -1084,7 +1216,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+         dv = dv_.value();
+         TORCH_CHECK(dv.dtype() == q_dtype, "dv must have the same dtype as q");
+         CHECK_DEVICE(dv);
+-        TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
++        TORCH_CHECK(dv.numel() == 0 || dv.stride(-1) == 1, "dv must have contiguous last dimension");
+         CHECK_SHAPE(dv, total_k, num_heads_k, head_size);
+     } else {
+         dv = torch::empty_like(v);
+@@ -1166,23 +1298,31 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     // We use a custom RNG that increases the offset by batch_size * nheads * 32.
+     int64_t counter_offset = params.b * params.h * 32;
+ 
+-    if ( rng_state.has_value() ) {
++    at::Tensor rng_state_buf;
++    if (rng_state.has_value() && rng_state.value().numel() >= 2) {
+         params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
+-    } else if( is_dropout ) {
++    } else if (is_dropout) {
+         // See Note [Acquire lock when using random generators]
+         std::lock_guard<std::mutex> lock(gen->mutex_);
+         params.philox_args = gen->philox_cuda_state(counter_offset);
+         auto seeds = at::cuda::philox::unpack(params.philox_args);
+-        params.rng_state[0] = std::get<0>(seeds);
+-        params.rng_state[1] = std::get<1>(seeds);
++        auto cpu_rng = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
++        auto *cpu_ptr = reinterpret_cast<uint64_t*>(cpu_rng.data_ptr());
++        cpu_ptr[0] = std::get<0>(seeds);
++        cpu_ptr[1] = std::get<1>(seeds);
++        rng_state_buf = cpu_rng.to(q.device());
++        params.rng_state = reinterpret_cast<uint64_t*>(rng_state_buf.data_ptr());
++    } else {
++        params.rng_state = nullptr;
+     }
+ 
+     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
+ 
+-    if (max_seqlen_q > 0) {
++    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+         launch(params, stream);
+     } else {
+-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
++        // Avoid launching a 0-block CUDA grid when either query or key sequence is empty.
++        dq.zero_();
+         dk_expanded.zero_();
+         dv_expanded.zero_();
+         softmax_d.zero_();
+@@ -1310,8 +1450,12 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         out = out_.value();
+         TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+         CHECK_DEVICE(out);
+-        TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
+-        CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_og);
++        TORCH_CHECK(out.numel() == 0 || out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
++        CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size_og);
++        if (seqlenq_ngroups_swapped) {
++            const int ngroups = sizes[2] / num_heads_k;
++            out = out.reshape({batch_size, num_heads_k, ngroups, head_size_og}).transpose(1, 2);
++        }
+         if (head_size_og % 8 != 0) { out = torch::empty_like(q_padded); }
+     } else {
+         out = torch::empty_like(q_padded);
+@@ -1452,7 +1596,14 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     auto stream = at::cuda::getCurrentCUDAStream().stream();
+     // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
+     // or paged KV cache
+-    run_mha_fwd(params, stream, /*force_split_kernel=*/k_.has_value() || cache_batch_idx_.has_value() || paged_KV);
++    if (seqlen_q == 0) {
++        // Nothing to compute; avoid launching a 0-block grid.
++    } else if (seqlen_k > 0 || k_.has_value()) {
++        run_mha_fwd(params, stream, /*force_split_kernel=*/k_.has_value() || cache_batch_idx_.has_value() || paged_KV);
++    } else {
++        out.zero_();
++        softmax_lse.fill_(std::numeric_limits<float>::infinity());
++    }
+ 
+     if (head_size_og % 8 != 0) {
+         out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
+@@ -1475,6 +1626,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.doc() = "FlashAttention";
+     m.def("fwd", &mha_fwd, "Forward pass");
++    m.def("fwd_inference", &mha_fwd_inference, "Fast inference forward pass");
+     m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
+     m.def("bwd", &mha_bwd, "Backward pass");
+     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+diff --git a/csrc/flash_attn/src/flash_bwd_kernel.h b/csrc/flash_attn/src/flash_bwd_kernel.h
+index 6023a6a..92896e9 100644
+--- a/csrc/flash_attn/src/flash_bwd_kernel.h
++++ b/csrc/flash_attn/src/flash_bwd_kernel.h
+@@ -442,7 +442,9 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
+         cute::copy(smem_tiled_copy_KV, tdPsV, tdPrV_copy_view);
+     }
+ 
+-    flash::Dropout dropout(params.rng_state[0], params.rng_state[1], params.p_dropout_in_uint8_t,
++    const uint64_t rng_seed = (Is_dropout && params.rng_state != nullptr) ? params.rng_state[0] : 0ULL;
++    const uint64_t rng_offset = (Is_dropout && params.rng_state != nullptr) ? params.rng_state[1] : 0ULL;
++    flash::Dropout dropout(rng_seed, rng_offset, params.p_dropout_in_uint8_t,
+                            bidb, bidh, tidx, params.h);
+ 
+     clear(acc_dv);
+diff --git a/csrc/flash_attn/src/flash_bwd_launch_template.h b/csrc/flash_attn/src/flash_bwd_launch_template.h
+index 3b79a01..6563af9 100644
+--- a/csrc/flash_attn/src/flash_bwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_bwd_launch_template.h
+@@ -21,7 +21,7 @@
+ #endif
+ 
+ // Define a macro for unsupported architecture handling to centralize the error message
+-#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80-sm90, but was built for < 8.0!");
++#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80+, but was built for < 8.0!");
+ 
+ // Use a macro to clean up kernel definitions
+ #define DEFINE_FLASH_BACKWARD_KERNEL(kernelName, ...) \
+@@ -102,8 +102,9 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, cudaStream_t stream)
+                         auto kernel = &flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Kernel_traits, Is_dropout && !Is_softcap, Is_causal, Is_local && !Is_causal, Has_alibi, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 128, IsEvenKConst, Is_softcap>;
+                         // auto kernel = &flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Kernel_traits, false, Is_causal, false, false, true, true>;
+                         if (smem_size_dq_dk_dv >= 48 * 1024)  {
+-                            C10_CUDA_CHECK(cudaFuncSetAttribute(
+-                                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_dq_dk_dv));
++                            static std::atomic<uint64_t> smem_mask{0};
++                            ensure_max_dynamic_smem_once(
++                                reinterpret_cast<const void*>(kernel), smem_size_dq_dk_dv, get_current_device(), smem_mask);
+                         }
+                         kernel<<<grid_n, Kernel_traits::kNThreads, smem_size_dq_dk_dv, stream>>>(params);
+                         C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -115,8 +116,9 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, cudaStream_t stream)
+ 
+     auto kernel_dq = &flash_bwd_convert_dq_kernel<Kernel_traits>;
+     if (Kernel_traits::kSmemdQSize >= 48 * 1024)  {
+-        C10_CUDA_CHECK(cudaFuncSetAttribute(
+-            kernel_dq, cudaFuncAttributeMaxDynamicSharedMemorySize, Kernel_traits::kSmemdQSize));
++        static std::atomic<uint64_t> smem_dq_mask{0};
++        ensure_max_dynamic_smem_once(
++            reinterpret_cast<const void*>(kernel_dq), Kernel_traits::kSmemdQSize, get_current_device(), smem_dq_mask);
+     }
+     kernel_dq<<<grid_m, Kernel_traits::kNThreads, Kernel_traits::kSmemdQSize, stream>>>(params, !params.deterministic ? 1 : gridDimx);
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -132,23 +134,16 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim32(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 32;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+-        if (max_smem_per_block >= 2 * ((3 * 128 + 2 * 128) * Headdim + 2 * 128 * 128)) { // 104 KB
++        if (max_smem_per_block >= 2 * ((3 * 128 + 2 * 128) * Headdim + 2 * 128 * 128)) { // >= 104 KB (sm80/sm90)
+             if constexpr(!Is_dropout) {  // We can afford more registers to keep V in registers
+                 run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+             } else {
+                 run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+             }
+-        } else {  // 96 KB
+-            run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
++        } else {  // 99 KB SMEM (sm86/sm89/sm120): 64x64 Vsmem uses 36 KB (2 CTAs/SM) and 125-128 regs with 0 stack spills.
++            run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+     });
+ }
+@@ -156,66 +151,25 @@ void run_mha_bwd_hdim32(Flash_bwd_params &params, cudaStream_t stream) {
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim64(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 64;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
+-    // printf("max_smem_per_block = %d\n", max_smem_per_block);
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+-        // Changing AtomLayoutMdQ from 2 to 4 takes the same time
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 2, false, false, T>>(params, stream);
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 2, true, false, T>>(params, stream);
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 2, 4, 4, false, false, T>>(params, stream);
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 4, false, false, T>, Is_dropout>(params, stream);
+-        // This is slightly faster. We want to split M more so we need fewer registers to store LSE.
+         if (max_smem_per_block >= 144 * 1024) {
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // This has a lot of register spilling
+-            // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, true, false, T>, Is_dropout>(params, stream);
+         } else {
+-            // if (params.h == params.h_k) {
+-                // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 4, false, false, T>, Is_dropout>(params, stream);
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-                // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 4, false, false, T>, Is_dropout>(params, stream);
+-                // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 4, true, false, T>, Is_dropout>(params, stream);
+-            // } else {
+-            // }
+         }
+     });
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 4, true, false, T>>(params, stream);
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 4, 2, 2, 2, true, false, T>>(params, stream);
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 32, 128, 4, 1, 4, 1, false, false, T>>(params, stream);
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 16, 128, 4, 1, 4, 1, false, false, T>>(params, stream);
+-    // M=128, N=64 is quite slow, I think because we need to read/write dQaccum twice as many times
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 2, 2, 2, false, T>>(params, stream);
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, false, T>>(params, stream);
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 4, false, T>>(params, stream);
+-
+-    // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 4, 4, 2, 4, false, false, T>>(params, stream);
+ }
+ 
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim96(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 96;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
+-    // printf("max_smem_per_block = %d\n", max_smem_per_block);
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if (max_smem_per_block >= 116 * 1024) {
+             if constexpr(!Is_dropout) {  // 92KB
+                 run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+             } else {  // 116 KB
+-                // This is faster for dropout since we don't have many registers to spare
+                 run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+             }
+         } else {
+@@ -227,48 +181,20 @@ void run_mha_bwd_hdim96(Flash_bwd_params &params, cudaStream_t stream) {
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim128(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 128;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
+-    // printf("max_smem_per_block = %d\n", max_smem_per_block);
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 32, 128, 8, 2, 2, 2, false, false, T>>(params, stream);
+-        // This is faster, in the case of sequence-parallel bwd (where we need fewer registers).
+-        // Out of these three, the 2nd one is slightly faster (2% faster than the first). Idk why.
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 2, 2, false, false, T>>(params, stream);
+         if (max_smem_per_block >= 144 * 1024) {
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_bwd_seqk_parallel<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, false, false, T>, Is_dropout>(params, stream);
+-            // run_flash_bwd_seqk_parallel<Flash_bwd_kernel_traits<Headdim, 128, 128, 8, 4, 4, 4, false, true, T>, Is_dropout>(params, stream);
+-            // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 2, true, false, T>, Is_dropout>(params, stream);
+-            // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 2, false, false, T>, Is_dropout>(params, stream);
+-            // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 2, 2, true, false, T>, Is_dropout>(params, stream);
+         } else {
+-            // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 2, 2, false, false, T>, Is_dropout>(params, stream);
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 2, 2, true, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 128, 8, 2, 4, 4, false, false, T>>(params, stream);
+-
+-        // run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 128, 64, 8, 4, 4, 4, false, false, T>>(params, stream);
+     });
+ }
+ 
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim160(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 160;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if (max_smem_per_block >= 116 * 1024) {
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 4, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+@@ -281,14 +207,7 @@ void run_mha_bwd_hdim160(Flash_bwd_params &params, cudaStream_t stream) {
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim192(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 192;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if (max_smem_per_block >= 136 * 1024) {
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 2, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
+@@ -301,22 +220,17 @@ void run_mha_bwd_hdim192(Flash_bwd_params &params, cudaStream_t stream) {
+ template<typename T, bool Is_causal>
+ void run_mha_bwd_hdim256(Flash_bwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 256;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
++    const int max_smem_per_block = get_max_smem_per_block(get_current_device());
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if (max_smem_per_block >= 176 * 1024) {  // H100
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 2, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         } else if (max_smem_per_block >= 144 * 1024) {  // A100, we don't do double buffering to save smem
+             run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 64, 8, 4, 2, 2, false, true, T>, Is_dropout, Is_causal>(params, stream);
+-        } else { // sm86 and sm89, max smem is 99 KB. Only works without dropout. V in regs and no double buffering.
++        } else { // sm86, sm89, sm120: max smem is 99 KB. Only works without dropout.
+             if constexpr (!Is_dropout) {
+                 run_flash_bwd<Flash_bwd_kernel_traits<Headdim, 64, 32, 8, 4, 1, 2, true, true, T>, false, Is_causal>(params, stream);
++            } else {
++                TORCH_CHECK(false, "FlashAttention backward for head_dim > 192 with dropout > 0 requires >= 144 KB shared memory per block (unsupported on 99 KB SMEM GPUs).");
+             }
+         }
+     });
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index 94352e5..4b4e993 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -65,16 +65,21 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+     constexpr int kHeadDim = Kernel_traits::kHeadDim;
+     constexpr int kNWarps = Kernel_traits::kNWarps;
+ 
+-    auto seed_offset = at::cuda::philox::unpack(params.philox_args);
+-    flash::Dropout dropout(std::get<0>(seed_offset), std::get<1>(seed_offset), params.p_dropout_in_uint8_t,
+-                           bidb, bidh, tidx, params.h);
+-
+-    // Save seed and offset for backward, before any early exiting. Otherwise the 0-th thread block might
+-    // exit early and no one saves the rng states.
+-    if (Is_dropout && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tidx == 0) {
+-        params.rng_state[0] = std::get<0>(seed_offset);
+-        params.rng_state[1] = std::get<1>(seed_offset);
++    uint64_t seed = 0ULL;
++    uint64_t offset = 0ULL;
++    if constexpr (Is_dropout) {
++        auto seed_offset = at::cuda::philox::unpack(params.philox_args);
++        seed = std::get<0>(seed_offset);
++        offset = std::get<1>(seed_offset);
++        // Save seed and offset for backward, before any early exiting. Otherwise the 0-th thread block might
++        // exit early and no one saves the rng states.
++        if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tidx == 0 && params.rng_state != nullptr) {
++            params.rng_state[0] = seed;
++            params.rng_state[1] = offset;
++        }
+     }
++    flash::Dropout dropout(seed, offset, params.p_dropout_in_uint8_t,
++                           bidb, bidh, tidx, params.h);
+ 
+     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
+     if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
+@@ -118,10 +123,12 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+         flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
+             gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
+         );
+-        #pragma unroll
+-        for (int m = 0; m < size<1>(tOgO); ++m) {
+-            const int row = get<0>(tOcO(0, m, 0));
+-            if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
++        if (params.softmax_lse_ptr != nullptr) {
++            #pragma unroll
++            for (int m = 0; m < size<1>(tOgO); ++m) {
++                const int row = get<0>(tOcO(0, m, 0));
++                if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
++            }
+         }
+         return;
+     }
+@@ -469,7 +476,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+     // Convert to ((2, 2), MMA_M, MMA_K) then take only the row indices.
+     Tensor taccOcO_row = logical_divide(taccOcO, Shape<_2>{})(make_coord(0, _), _, 0);
+     CUTE_STATIC_ASSERT_V(size(lse) == size(taccOcO_row));                     // MMA_M
+-    if (get<1>(taccOcO_row(0)) == 0) {
++    if (params.softmax_lse_ptr != nullptr && get<1>(taccOcO_row(0)) == 0) {
+         #pragma unroll
+         for (int mi = 0; mi < size(lse); ++mi) {
+             const int row = get<0>(taccOcO_row(mi));
+@@ -566,10 +573,12 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
+             gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
+         );
+-        #pragma unroll
+-        for (int m = 0; m < size<1>(tOgOaccum); ++m) {
+-            const int row = get<0>(tOcO(0, m, 0));
+-            if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSEaccum(row) = Split ? -INFINITY : INFINITY; }
++        if (Split || params.softmax_lse_ptr != nullptr) {
++            #pragma unroll
++            for (int m = 0; m < size<1>(tOgOaccum); ++m) {
++                const int row = get<0>(tOcO(0, m, 0));
++                if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSEaccum(row) = Split ? -INFINITY : INFINITY; }
++            }
+         }
+         return;
+     }
+@@ -1046,7 +1055,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+     // Convert to ((2, 2), MMA_M, MMA_K) then take only the row indices.
+     Tensor taccOcO_row = logical_divide(taccOcO, Shape<_2>{})(make_coord(0, _), _, 0);
+     CUTE_STATIC_ASSERT_V(size(lse) == size(taccOcO_row));                     // MMA_M
+-    if (get<1>(taccOcO_row(0)) == 0) {
++    if ((Split || params.softmax_lse_ptr != nullptr) && get<1>(taccOcO_row(0)) == 0) {
+         #pragma unroll
+         for (int mi = 0; mi < size(lse); ++mi) {
+             const int row = get<0>(taccOcO_row(mi));
+@@ -1195,14 +1204,15 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
+     // lse_logsum is log(0.0) = -INFINITY and we get NaN when we do lse_accum(l) - lse_logsum.
+     ElementAccum lse_logsum = (lse_sum == 0.f || lse_sum != lse_sum) ? INFINITY : logf(lse_sum) + lse_max;
+     // if (bidx == 0 && tidx < 32) { printf("tidx = %d, lse = %f, lse_max = %f, lse_logsum = %f\n", tidx, lse_accum(0), lse_max, lse_logsum); }
+-    if (tidx % kRowsPerLoadTranspose == 0 && tidx / kRowsPerLoadTranspose < kBlockM) {
+-        if (params.unpadded_lse) {
+-            const index_t lse_offset = row_offset_lse + tidx / kRowsPerLoadTranspose;
+-            if (lse_offset < lse_size) {
++    if (params.softmax_lse_ptr != nullptr && tidx % kRowsPerLoadTranspose == 0 && tidx / kRowsPerLoadTranspose < kBlockM) {
++        const index_t col_idx = tidx / kRowsPerLoadTranspose;
++        const index_t lse_offset = row_offset_lse + col_idx;
++        if (lse_offset < lse_size) {
++            if (params.unpadded_lse) {
+                 gLSE_unpadded(lse_offset) = lse_logsum;
++            } else {
++                gLSE(col_idx) = lse_logsum;
+             }
+-        } else {
+-            gLSE(tidx / kRowsPerLoadTranspose) = lse_logsum;
+         }
+     }
+     // Store the scales exp(lse - lse_logsum) in shared memory.
+diff --git a/csrc/flash_attn/src/flash_fwd_launch_template.h b/csrc/flash_attn/src/flash_fwd_launch_template.h
+index b04667c..0169604 100644
+--- a/csrc/flash_attn/src/flash_fwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_fwd_launch_template.h
+@@ -19,7 +19,7 @@
+ #endif
+ 
+ // Define a macro for unsupported architecture handling to centralize the error message
+-#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80-sm90, but was built for < 8.0!");
++#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80+, but was built for < 8.0!");
+ 
+ // Use a macro to clean up kernel definitions
+ #define DEFINE_FLASH_FORWARD_KERNEL(kernelName, ...) \
+@@ -78,8 +78,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+                             // printf("IsEvenMNConst = %d, IsEvenKConst = %d, Is_local = %d, Is_causal = %d, ReturnSoftmaxConst = %d, Is_dropout = %d\n", int(IsEvenMNConst), int(IsEvenKConst), int(Is_local), int(Is_causal), int(ReturnSoftmaxConst), int(Is_dropout));
+                             // auto kernel = &flash_fwd_kernel<Kernel_traits, false, Is_causal, false, true, true, false>;
+                             if (smem_size >= 48 * 1024) {
+-                                C10_CUDA_CHECK(cudaFuncSetAttribute(
+-                                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++                                static std::atomic<uint64_t> smem_mask{0};
++                                ensure_max_dynamic_smem_once(
++                                    reinterpret_cast<const void*>(kernel), smem_size, get_current_device(), smem_mask);
+                             }
+                             // int ctas_per_sm;
+                             // cudaError status_ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+@@ -118,8 +119,9 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+                                 // auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, false, true, Split, Append_KV>;
+                                 // auto kernel = &flash_fwd_splitkv_kernel<Kernel_traits, Is_causal, false, IsEvenKConst>;
+                                 if (smem_size >= 48 * 1024) {
+-                                    C10_CUDA_CHECK(cudaFuncSetAttribute(
+-                                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++                                    static std::atomic<uint64_t> smem_mask{0};
++                                    ensure_max_dynamic_smem_once(
++                                        reinterpret_cast<const void*>(kernel), smem_size, get_current_device(), smem_mask);
+                                 }
+                                 kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
+                                 C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -171,26 +173,27 @@ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim32(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 32;
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+-        run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
++        // 64x64 with Q in registers and shared Q/K smem eliminates sm_120 register spilling
++        // (92-128 regs vs 232-255+spill), reduces smem to 8 KB (4-5 CTAs/SM), and matches
++        // non-128-aligned vision sequence lengths (e.g. YOLOv13 1600 = 25*64).
++        run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
+     });
+ }
+ 
+ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 64;
++    auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
++    const bool is_sm12x = cc_major == 12;
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if constexpr(!Is_dropout) {
+-            // Using 8 warps is 18% slower for seqlen=2k, 2 warps is 5% slower
+-            // Using block size (64 x 256) is 27% slower for seqlen=2k
+-            // Using block size (256 x 64) is 85% slower for seqlen=2k, because of register spilling
+-            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
++            if (is_sm12x && params.seqlen_k <= 2048) {
++                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
++            } else {
++                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
++            }
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+     });
+ }
+@@ -199,9 +202,9 @@ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 96;
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x = cc_major == 8 && cc_minor > 0;
++    bool is_sm8x = is_small_smem_arch(cc_major, cc_minor);
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+-        // For sm86 or sm89, 64 x 64 is the fastest for causal (because it's square),
++        // For sm86, sm89, or sm120 (100 KB SMEM), 64 x 64 is faster for causal (square tile).
+         if (is_sm8x) {
+             if constexpr(!Is_causal) {
+                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+@@ -211,11 +214,6 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
+-        // These two are always slower
+-        // run_flash_fwd<Flash_fwd_kernel_traits<96, 128, 128, 4, true, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<96, 64, 128, 4, true, T>>(params, stream);
+     });
+ }
+ 
+@@ -223,12 +221,15 @@ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 128;
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x = cc_major == 8 && cc_minor > 0;
++    const bool is_sm12x = cc_major == 12;
++    const bool is_sm8x = cc_major == 8 && cc_minor > 0;
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         if constexpr(!Is_dropout) {
+-            // For sm86 or sm89, 64 x 64 is the fastest for causal (because it's square),
+-            // and 128 x 32 (48 KB smem) is the fastest for non-causal since we get 2 CTAs per SM.
+-            if (is_sm8x) {
++            // On sm120 (100 KB SMEM), 64x64 (48 KB = 2 CTAs/SM) outperforms both 128x64 (1 CTA/SM)
++            // and 128x32 (2x K/V loads) by ~1.56-1.59x on RTX 5070 Ti.
++            if (is_sm12x) {
++                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
++            } else if (is_sm8x) {
+                 if constexpr(!Is_causal) {
+                     run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+                 } else {
+@@ -237,19 +238,8 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
+             } else {
+                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+             }
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 128, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // Using 8 warps (128 x 128 and 256 x 64) is 28% slower for seqlen=2k
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // 1st ones are good for H100, A100
+-            // 2nd one is good for A6000 bc we get slightly better occupancy
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, true, false, T>, Is_dropout, Is_causal>(params, stream);
+-            // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, true, true, T>, Is_dropout, Is_causal>(params, stream);
+         }
+     });
+ }
+@@ -258,11 +248,10 @@ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim160(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 160;
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x = cc_major == 8 && cc_minor > 0;
++    bool is_sm8x = is_small_smem_arch(cc_major, cc_minor);
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         // For A100, H100, 128 x 32 is the fastest.
+-        // For sm86 or sm89, 64 x 64 is the fastest for causal (because it's square),
+-        // and 128 x 64 with 8 warps is the fastest for non-causal.
++        // For sm86, sm89, or sm120, 64 x 64 is faster for causal, and 128 x 64 with 8 warps for non-causal.
+         if (is_sm8x) {
+             if constexpr(!Is_causal) {
+                 run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+@@ -272,13 +261,6 @@ void run_mha_fwd_hdim160(Flash_fwd_params &params, cudaStream_t stream) {
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 4, false, true, T>, Is_dropout, Is_causal>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 128, 4, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 8, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 8, false, T>>(params, stream);
+     });
+ }
+ 
+@@ -291,39 +273,22 @@ void run_mha_fwd_hdim192(Flash_fwd_params &params, cudaStream_t stream) {
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 128, 4, false, T>>(params, stream);
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 128, 8, false, T>>(params, stream);
+     });
+ }
+ 
+ template<typename T, bool Is_causal>
+ void run_mha_fwd_hdim256(Flash_fwd_params &params, cudaStream_t stream) {
+     constexpr static int Headdim = 256;
+-    int device;
+-    cudaGetDevice(&device);
+-    int max_smem_per_sm, max_smem_per_block;
+-    cudaError status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
+-    status_ = cudaDeviceGetAttribute(
+-        &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+-    if (status_ != cudaSuccess) {
+-      C10_CUDA_CHECK(status_);
+-    }
+-    // printf("max_smem_per_sm = %d, max_smem_per_block = %d\n", max_smem_per_sm, max_smem_per_block);
++    const auto& dev_info = get_device_info(get_current_device());
++    const int max_smem_per_sm = dev_info.max_smem_per_sm;
++    const int max_smem_per_block = dev_info.max_smem_per_block;
+     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
+         // For A100, we want to run with 128 x 64 (128KB smem).
+-        // For H100 we want to run with 64 x 64 (96KB smem) since then we can get 2 CTAs per SM.
++        // For H100 and sm120 we want to run with 64 x 64 (96KB smem).
+         if (max_smem_per_block >= 2 * Headdim * (128 + 2 * 64) && max_smem_per_sm < 4 * Headdim * (64 + 2 * 64)) {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         } else {
+             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+         }
+-        // 64 KB
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
+-        // 96 KB
+-        // run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 32, 8, false, false, T>, Is_dropout, Is_causal>(params, stream);
+     });
+ }
+diff --git a/csrc/flash_attn/src/hardware_info.h b/csrc/flash_attn/src/hardware_info.h
+index b218a29..418fd37 100644
+--- a/csrc/flash_attn/src/hardware_info.h
++++ b/csrc/flash_attn/src/hardware_info.h
+@@ -4,22 +4,34 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <tuple>
+ 
+ #if !defined(__CUDACC_RTC__)
+ #include "cuda_runtime.h"
++#include <c10/cuda/CUDAException.h>
+ #endif
+ 
++#if !defined(__CUDACC_RTC__)
++#define CHECK_CUDA(call) C10_CUDA_CHECK(call)
++#else
+ #define CHECK_CUDA(call)                                                       \
+   do {                                                                         \
+     cudaError_t status_ = call;                                                \
+     if (status_ != cudaSuccess) {                                              \
+       fprintf(stderr, "CUDA error (%s:%d): %s\n", __FILE__, __LINE__,          \
+               cudaGetErrorString(status_));                                    \
+-      exit(1);                                                                 \
+     }                                                                          \
+   } while (0)
++#endif
+ 
++struct FlashDeviceInfo {
++    int cc_major = 0;
++    int cc_minor = 0;
++    int num_sm = 0;
++    int max_smem_per_block = 0;
++    int max_smem_per_sm = 0;
++};
+ 
+ inline int get_current_device() {
+     int device;
+@@ -27,15 +39,84 @@ inline int get_current_device() {
+     return device;
+ }
+ 
++inline FlashDeviceInfo query_device_info_uncached(int device) {
++    FlashDeviceInfo info;
++    CHECK_CUDA(cudaDeviceGetAttribute(&info.cc_major, cudaDevAttrComputeCapabilityMajor, device));
++    CHECK_CUDA(cudaDeviceGetAttribute(&info.cc_minor, cudaDevAttrComputeCapabilityMinor, device));
++    CHECK_CUDA(cudaDeviceGetAttribute(&info.num_sm, cudaDevAttrMultiProcessorCount, device));
++    CHECK_CUDA(cudaDeviceGetAttribute(&info.max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
++    CHECK_CUDA(cudaDeviceGetAttribute(&info.max_smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
++    return info;
++}
++
++inline const FlashDeviceInfo& get_device_info(int device) {
++    constexpr int kMaxCachedDevices = 64;
++    if (device >= 0 && device < kMaxCachedDevices) {
++        static FlashDeviceInfo cache[kMaxCachedDevices];
++        static std::atomic<int> state[kMaxCachedDevices]{};
++        if (state[device].load(std::memory_order_acquire) == 2) {
++            return cache[device];
++        }
++        int expected = 0;
++        if (state[device].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
++            try {
++                cache[device] = query_device_info_uncached(device);
++                state[device].store(2, std::memory_order_release);
++            } catch (...) {
++                state[device].store(0, std::memory_order_release);
++                throw;
++            }
++            return cache[device];
++        }
++        while (state[device].load(std::memory_order_acquire) == 1) {
++            // Brief spin while another thread initializes this device entry.
++        }
++        if (state[device].load(std::memory_order_acquire) == 2) {
++            return cache[device];
++        }
++    }
++    thread_local FlashDeviceInfo fallback;
++    fallback = query_device_info_uncached(device);
++    return fallback;
++}
++
+ inline std::tuple<int, int> get_compute_capability(int device) {
+-    int capability_major, capability_minor;
+-    CHECK_CUDA(cudaDeviceGetAttribute(&capability_major, cudaDevAttrComputeCapabilityMajor, device));
+-    CHECK_CUDA(cudaDeviceGetAttribute(&capability_minor, cudaDevAttrComputeCapabilityMinor, device));
+-    return {capability_major, capability_minor};
++    const auto& info = get_device_info(device);
++    return {info.cc_major, info.cc_minor};
+ }
+ 
+ inline int get_num_sm(int device) {
+-    int multiprocessor_count;
+-    CHECK_CUDA(cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device));
+-    return multiprocessor_count;
++    return get_device_info(device).num_sm;
++}
++
++inline int get_max_smem_per_block(int device) {
++    return get_device_info(device).max_smem_per_block;
++}
++
++inline int get_max_smem_per_sm(int device) {
++    return get_device_info(device).max_smem_per_sm;
++}
++
++// Consumer Ampere (sm86), Ada (sm89), and Blackwell consumer (sm120/sm12x) share
++// ~99-100 KB shared memory per SM, unlike datacenter sm80 (164 KB) / sm90 (228 KB).
++inline bool is_small_smem_arch(int cc_major, int cc_minor) {
++    return (cc_major == 8 && cc_minor > 0) || (cc_major == 12);
++}
++
++inline void ensure_max_dynamic_smem_once(const void* kernel, size_t smem_size, int device, std::atomic<uint64_t>& configured_mask) {
++    if (smem_size < 48 * 1024) {
++        return;
++    }
++    if (device >= 0 && device < 64) {
++        const uint64_t bit = uint64_t(1) << device;
++        if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) {
++            return;
++        }
++        CHECK_CUDA(cudaFuncSetAttribute(
++            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++        configured_mask.fetch_or(bit, std::memory_order_release);
++        return;
++    }
++    CHECK_CUDA(cudaFuncSetAttribute(
++        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+ }
+diff --git a/csrc/flash_attn/src/static_switch.h b/csrc/flash_attn/src/static_switch.h
+index a57702f..e922592 100644
+--- a/csrc/flash_attn/src/static_switch.h
++++ b/csrc/flash_attn/src/static_switch.h
+@@ -87,28 +87,99 @@
+     }                                        \
+   }()
+ 
+-#define HEADDIM_SWITCH(HEADDIM, ...)   \
+-  [&] {                                    \
+-    if (HEADDIM <= 32) {                   \
+-      constexpr static int kHeadDim = 32;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 64) {            \
+-      constexpr static int kHeadDim = 64;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 96) {            \
+-      constexpr static int kHeadDim = 96;  \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 128) {           \
+-      constexpr static int kHeadDim = 128; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 160) {           \
+-      constexpr static int kHeadDim = 160; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 192) {           \
+-      constexpr static int kHeadDim = 192; \
+-      return __VA_ARGS__();                \
+-    } else if (HEADDIM <= 256) {           \
+-      constexpr static int kHeadDim = 256; \
+-      return __VA_ARGS__();                \
+-    }                                      \
++#if !defined(FLASHATTENTION_ENABLE_HDIM_32) && !defined(FLASHATTENTION_ENABLE_HDIM_64) && \
++    !defined(FLASHATTENTION_ENABLE_HDIM_96) && !defined(FLASHATTENTION_ENABLE_HDIM_128) && \
++    !defined(FLASHATTENTION_ENABLE_HDIM_160) && !defined(FLASHATTENTION_ENABLE_HDIM_192) && \
++    !defined(FLASHATTENTION_ENABLE_HDIM_256)
++  #define FLASHATTENTION_ENABLE_HDIM_32
++  #define FLASHATTENTION_ENABLE_HDIM_64
++  #define FLASHATTENTION_ENABLE_HDIM_96
++  #define FLASHATTENTION_ENABLE_HDIM_128
++  #define FLASHATTENTION_ENABLE_HDIM_160
++  #define FLASHATTENTION_ENABLE_HDIM_192
++  #define FLASHATTENTION_ENABLE_HDIM_256
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_32
++  #define FLASHATTENTION_CASE_HDIM_32(...)   \
++    constexpr static int kHeadDim = 32;      \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_32(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim <= 32 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_64
++  #define FLASHATTENTION_CASE_HDIM_64(...)   \
++    constexpr static int kHeadDim = 64;      \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_64(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 33..64 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_96
++  #define FLASHATTENTION_CASE_HDIM_96(...)   \
++    constexpr static int kHeadDim = 96;      \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_96(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 65..96 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_128
++  #define FLASHATTENTION_CASE_HDIM_128(...)  \
++    constexpr static int kHeadDim = 128;     \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_128(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 97..128 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_160
++  #define FLASHATTENTION_CASE_HDIM_160(...)  \
++    constexpr static int kHeadDim = 160;     \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_160(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 129..160 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_192
++  #define FLASHATTENTION_CASE_HDIM_192(...)  \
++    constexpr static int kHeadDim = 192;     \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_192(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 161..192 support.");
++#endif
++
++#ifdef FLASHATTENTION_ENABLE_HDIM_256
++  #define FLASHATTENTION_CASE_HDIM_256(...)  \
++    constexpr static int kHeadDim = 256;     \
++    return __VA_ARGS__();
++#else
++  #define FLASHATTENTION_CASE_HDIM_256(...) \
++    TORCH_CHECK(false, "This FlashAttention build was compiled without head_dim 193..256 support.");
++#endif
++
++#define HEADDIM_SWITCH(HEADDIM, ...)          \
++  [&] {                                       \
++    if ((HEADDIM) <= 32) {                    \
++      FLASHATTENTION_CASE_HDIM_32(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 64) {             \
++      FLASHATTENTION_CASE_HDIM_64(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 96) {             \
++      FLASHATTENTION_CASE_HDIM_96(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 128) {            \
++      FLASHATTENTION_CASE_HDIM_128(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 160) {            \
++      FLASHATTENTION_CASE_HDIM_160(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 192) {            \
++      FLASHATTENTION_CASE_HDIM_192(__VA_ARGS__) \
++    } else if ((HEADDIM) <= 256) {            \
++      FLASHATTENTION_CASE_HDIM_256(__VA_ARGS__) \
++    } else {                                  \
++      TORCH_CHECK(false, "FlashAttention supports head_dim <= 256 only."); \
++    }                                         \
+   }()
+diff --git a/flash_attn/bert_padding.py b/flash_attn/bert_padding.py
+index 3c2d351..b6ea8a5 100644
+--- a/flash_attn/bert_padding.py
++++ b/flash_attn/bert_padding.py
+@@ -2,7 +2,27 @@
+ 
+ import torch
+ import torch.nn.functional as F
+-from einops import rearrange, repeat
++try:
++    from einops import rearrange, repeat
++except ImportError:
++    def rearrange(tensor, pattern, **axes_lengths):
++        if pattern == "b ... -> b (...)":
++            return tensor.reshape(tensor.shape[0], -1)
++        if pattern == "b s ... -> (b s) ...":
++            return tensor.reshape(-1, *tensor.shape[2:])
++        if pattern == "(b s) ... -> b s ...":
++            b = axes_lengths["b"]
++            return tensor.reshape(b, tensor.shape[0] // b, *tensor.shape[1:])
++        raise ImportError(
++            f"einops is required for pattern {pattern!r}. Install with `pip install einops`."
++        )
++
++    def repeat(tensor, pattern, **axes_lengths):
++        if pattern == "z -> z d":
++            return tensor.unsqueeze(1).expand(-1, axes_lengths["d"])
++        raise ImportError(
++            f"einops is required for pattern {pattern!r}. Install with `pip install einops`."
++        )
+ 
+ 
+ class IndexFirstAxis(torch.autograd.Function):
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 3013499..8e5166b 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -17,7 +17,7 @@ else:
+ # isort: on
+ 
+ def maybe_contiguous(x):
+-    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
++    return x.contiguous() if x is not None and x.numel() > 0 and x.stride(-1) != 1 else x
+ 
+ 
+ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
+@@ -27,19 +27,22 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
+     is_sm8x = major == 8 and minor > 0  # Only include sm86 and sm89, exclude sm80 (A100)
+     is_sm80 = major == 8 and minor == 0
+     is_sm90 = major == 9 and minor == 0
++    is_sm12x = major == 12
+     if head_dim <= 32:
+-        return 128
++        return 64
+     if head_dim <= 64:
+         return 128 if not is_dropout else 64
+     elif head_dim <= 96:
+         return 64
+     elif head_dim <= 128:
+-        if is_sm8x:
++        if is_sm12x:
++            return 64 if not is_dropout else 32
++        elif is_sm8x:
+             return 64 if (not is_dropout and is_causal) else 32
+         else:
+             return 64 if not is_dropout else 32
+     elif head_dim <= 160:
+-        if is_sm8x:
++        if is_sm8x or is_sm12x:
+             return 64
+         else:
+             return 32
+@@ -51,6 +54,14 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
+         return 64
+ 
+ 
++_HAS_FWD_INFERENCE = hasattr(flash_attn_gpu, "fwd_inference")
++_torch_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
++
++
++def _is_compiling() -> bool:
++    return _torch_compiler_is_compiling() if _torch_compiler_is_compiling is not None else False
++
++
+ def round_multiple(x, m):
+     return (x + m - 1) // m * m
+ 
+@@ -1045,6 +1056,26 @@ def flash_attn_qkvpacked_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (
++        _HAS_FWD_INFERENCE
++        and not return_attn_probs
++        and dropout_p == 0.0
++        and not (torch.is_grad_enabled() and qkv.requires_grad)
++        and not _is_compiling()
++    ):
++        if softmax_scale is None:
++            softmax_scale = qkv.shape[-1] ** (-0.5)
++        return flash_attn_gpu.fwd_inference(
++            qkv[:, :, 0],
++            qkv[:, :, 1],
++            qkv[:, :, 2],
++            alibi_slopes,
++            softmax_scale,
++            causal,
++            window_size[0],
++            window_size[1],
++            softcap,
++        )
+     return FlashAttnQKVPackedFunc.apply(
+         qkv,
+         dropout_p,
+@@ -1122,6 +1153,26 @@ def flash_attn_kvpacked_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (
++        _HAS_FWD_INFERENCE
++        and not return_attn_probs
++        and dropout_p == 0.0
++        and not (torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad))
++        and not _is_compiling()
++    ):
++        if softmax_scale is None:
++            softmax_scale = q.shape[-1] ** (-0.5)
++        return flash_attn_gpu.fwd_inference(
++            q,
++            kv[:, :, 0],
++            kv[:, :, 1],
++            alibi_slopes,
++            softmax_scale,
++            causal,
++            window_size[0],
++            window_size[1],
++            softcap,
++        )
+     return FlashAttnKVPackedFunc.apply(
+         q,
+         kv,
+@@ -1198,6 +1249,26 @@ def flash_attn_func(
+             The output of softmax (possibly with different scaling). It also encodes the dropout
+             pattern (negative means that location was dropped, nonnegative means it was kept).
+     """
++    if (
++        _HAS_FWD_INFERENCE
++        and not return_attn_probs
++        and dropout_p == 0.0
++        and not (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad))
++        and not _is_compiling()
++    ):
++        if softmax_scale is None:
++            softmax_scale = q.shape[-1] ** (-0.5)
++        return flash_attn_gpu.fwd_inference(
++            q,
++            k,
++            v,
++            alibi_slopes,
++            softmax_scale,
++            causal,
++            window_size[0],
++            window_size[1],
++            softcap,
++        )
+     return FlashAttnFunc.apply(
+         q,
+         k,
+diff --git a/setup.py b/setup.py
+index a802a7e..81fa961 100644
+--- a/setup.py
++++ b/setup.py
+@@ -20,6 +20,7 @@ import urllib.error
+ from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+ 
+ import torch
++from torch.utils import cpp_extension
+ from torch.utils.cpp_extension import (
+     BuildExtension,
+     CppExtension,
+@@ -29,6 +30,10 @@ from torch.utils.cpp_extension import (
+     IS_HIP_EXTENSION,
+ )
+ 
++# Preserve MSVC version detection when Windows uses a localized (non-UTF-8) code page.
++if sys.platform == "win32":
++    cpp_extension.SUBPROCESS_DECODE_ARGS = ("utf-8", "replace")
++
+ 
+ with open("README.md", "r", encoding="utf-8") as fh:
+     long_description = fh.read()
+@@ -65,6 +70,21 @@ FORCE_CXX11_ABI = os.getenv("FLASH_ATTENTION_FORCE_CXX11_ABI", "FALSE") == "TRUE
+ USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
+ 
+ 
++ALL_HEAD_DIMS = ("32", "64", "96", "128", "160", "192", "256")
++
++
++@functools.lru_cache(maxsize=None)
++def selected_head_dims():
++    raw = os.getenv("FLASH_ATTN_HEAD_DIMS", "").strip()
++    if not raw:
++        return list(ALL_HEAD_DIMS)
++    dims = [d.strip() for d in raw.replace(",", ";").split(";") if d.strip()]
++    invalid = [d for d in dims if d not in ALL_HEAD_DIMS]
++    if invalid:
++        raise ValueError(f"Unsupported FLASH_ATTN_HEAD_DIMS: {invalid}. Valid: {ALL_HEAD_DIMS}")
++    return dims
++
++
+ @functools.lru_cache(maxsize=None)
+ def cuda_archs() -> str:
+     return os.getenv("FLASH_ATTN_CUDA_ARCHS", "80;90;100;120").split(";")
+@@ -148,7 +168,7 @@ ext_modules = []
+ if IS_ROCM:
+     if not USE_TRITON_ROCM:
+         subprocess.run(["git", "submodule", "update", "--init", "csrc/composable_kernel"])
+-else:
++elif not (Path(this_dir) / "csrc/cutlass/include/cutlass/cutlass.h").is_file():
+     subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
+ 
+ if not SKIP_CUDA_BUILD and not IS_ROCM:
+@@ -177,107 +197,45 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
+         if bare_metal_version >= Version("12.8") and "100" in cuda_archs():
+             cc_flag.append("-gencode")
+             cc_flag.append("arch=compute_100,code=sm_100")
++        include_ptx = os.getenv("FLASH_ATTN_INCLUDE_PTX", "1").strip().lower() not in ("0", "false", "no")
+         if bare_metal_version >= Version("12.8") and "120" in cuda_archs():
+             cc_flag.append("-gencode")
+             cc_flag.append("arch=compute_120,code=sm_120")
++            if include_ptx:
++                cc_flag.append("-gencode")
++                cc_flag.append("arch=compute_120,code=compute_120")
++        if bare_metal_version >= Version("12.8"):
++            cc_flag.append("--compress-mode=size")
+ 
+     # HACK: The compiler flag -D_GLIBCXX_USE_CXX11_ABI is set to be the same as
+     # torch._C._GLIBCXX_USE_CXX11_ABI
+     # https://github.com/pytorch/pytorch/blob/8472c24e3b5b60150096486616d98b7bea01500b/torch/utils/cpp_extension.py#L920
+     if FORCE_CXX11_ABI:
+         torch._C._GLIBCXX_USE_CXX11_ABI = True
++
++    head_dims = selected_head_dims()
++    hdim_defines = [f"-DFLASHATTENTION_ENABLE_HDIM_{d}" for d in head_dims]
++    cuda_sources = ["csrc/flash_attn/flash_api.cpp"]
++    for prefix in (
++        "flash_fwd_hdim",
++        "flash_fwd_split_hdim",
++        "flash_bwd_hdim",
++    ):
++        for d in head_dims:
++            for dtype_tag in ("fp16", "bf16"):
++                cuda_sources.append(f"csrc/flash_attn/src/{prefix}{d}_{dtype_tag}_sm80.cu")
++                cuda_sources.append(f"csrc/flash_attn/src/{prefix}{d}_{dtype_tag}_causal_sm80.cu")
++
+     ext_modules.append(
+         CUDAExtension(
+             name="flash_attn_2_cuda",
+-            sources=[
+-                "csrc/flash_attn/flash_api.cpp",
+-                "csrc/flash_attn/src/flash_fwd_hdim32_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim32_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_hdim256_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim32_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim32_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_bwd_hdim256_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim32_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim32_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_fp16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_bf16_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim32_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim32_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim64_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim96_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim128_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim160_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim192_bf16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_fp16_causal_sm80.cu",
+-                "csrc/flash_attn/src/flash_fwd_split_hdim256_bf16_causal_sm80.cu",
+-            ],
++            sources=cuda_sources,
+             extra_compile_args={
+-                "cxx": ["-O3", "-std=c++17"],
++                "cxx": (
++                    ["/O2", "/std:c++17", "/Zc:preprocessor", "/DNDEBUG"] + hdim_defines
++                    if sys.platform == "win32"
++                    else ["-O3", "-std=c++17"] + hdim_defines
++                ),
+                 "nvcc": append_nvcc_threads(
+                     [
+                         "-O3",
+@@ -299,7 +257,9 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
+                         # "-DFLASHATTENTION_DISABLE_UNEVEN_K",
+                         # "-DFLASHATTENTION_DISABLE_LOCAL",
+                     ]
++                    + hdim_defines
+                     + cc_flag
++                    + (["-Xcompiler=/Zc:preprocessor"] if sys.platform == "win32" else [])
+                 ),
+             },
+             include_dirs=[
