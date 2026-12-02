@@ -1006,7 +1006,7 @@ index b6ea8a5656b85f2579331c5479bfcbd6a573c071..cd73f504f7bf1c7c0c0f9c8fcf8ab2b1
 -    return rearrange(output, "(b s) ... -> b s ...", b=batch)
 +    return output.unflatten(0, (batch, seqlen))
 diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
-index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a0e1afe6f 100644
+index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..a831412eabd47960b81de115e924a99f04980d6a 100644
 --- a/flash_attn/flash_attn_interface.py
 +++ b/flash_attn/flash_attn_interface.py
 @@ -54,6 +54,8 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
@@ -1018,7 +1018,24 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
  _HAS_FWD_INFERENCE = hasattr(flash_attn_gpu, "fwd_inference")
  _torch_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
  
-@@ -144,7 +146,8 @@ def _flash_attn_forward_fake(
+@@ -62,6 +64,16 @@ def _is_compiling() -> bool:
+     return _torch_compiler_is_compiling() if _torch_compiler_is_compiling is not None else False
+ 
+ 
++def _distinct_autograd_slots(q, k, v):
++    # Give AOTAutograd separate input slots when callers reuse the same Tensor.
++    # These views share storage and route each partial gradient back to its input.
++    if v is q or v is k:
++        v = v.view_as(v)
++    if k is q:
++        k = k.view_as(k)
++    return k, v
++
++
+ def round_multiple(x, m):
+     return (x + m - 1) // m * m
+ 
+@@ -144,7 +156,8 @@ def _flash_attn_forward_fake(
      p = torch.empty((0,), dtype=q.dtype, device=q.device, layout=q.layout)
      if return_softmax:
          p = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128), round_multiple(seqlen_k, 128)), dtype=q.dtype, device=q.device, layout=q.layout)
@@ -1028,7 +1045,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
  
      return out, softmax_lse, p, rng_state
  
-@@ -240,7 +243,8 @@ def _flash_attn_varlen_forward_fake(
+@@ -240,7 +253,8 @@ def _flash_attn_varlen_forward_fake(
      seqlen_k_rounded = round_multiple(max_seqlen_k, 128)
      if return_softmax:
          p = torch.empty((batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded), dtype=q.dtype, device=q.device, layout=q.layout)
@@ -1038,7 +1055,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
      return out, softmax_lse, p, rng_state
  
  
-@@ -471,7 +475,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
+@@ -471,7 +485,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
          is_grad = is_grad_enabled and qkv.requires_grad
          if softmax_scale is None:
              softmax_scale = qkv.shape[-1] ** (-0.5)
@@ -1047,7 +1064,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          head_size_og = q.size(3)
          if head_size_og % 8 != 0:
              q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-@@ -518,9 +522,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
+@@ -518,9 +532,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
              v,
              out,
              softmax_lse,
@@ -1058,7 +1075,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              ctx.dropout_p,
              ctx.softmax_scale,
              ctx.causal,
-@@ -555,7 +557,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
+@@ -555,7 +567,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
          is_grad = is_grad_enabled and qkv.requires_grad
          if softmax_scale is None:
              softmax_scale = qkv.shape[-1] ** (-0.5)
@@ -1067,7 +1084,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          head_size_og = q.size(2)
          if head_size_og % 8 != 0:
              q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-@@ -608,9 +610,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
+@@ -608,9 +620,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
              v,
              out,
              softmax_lse,
@@ -1078,7 +1095,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              cu_seqlens,
              cu_seqlens,
              ctx.max_seqlen,
-@@ -650,7 +650,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
+@@ -650,7 +660,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
          )
          if softmax_scale is None:
              softmax_scale = q.shape[-1] ** (-0.5)
@@ -1087,7 +1104,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          head_size_og = q.size(3)
          if head_size_og % 8 != 0:
              q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-@@ -699,8 +699,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
+@@ -699,8 +709,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
              out,
              softmax_lse,
              dq,
@@ -1097,7 +1114,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              ctx.dropout_p,
              ctx.softmax_scale,
              ctx.causal,
-@@ -741,7 +740,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
+@@ -741,7 +750,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
          )
          if softmax_scale is None:
              softmax_scale = q.shape[-1] ** (-0.5)
@@ -1106,7 +1123,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          head_size_og = q.size(2)
          if head_size_og % 8 != 0:
              q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-@@ -799,8 +798,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
+@@ -799,8 +808,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
              out,
              softmax_lse,
              dq,
@@ -1116,7 +1133,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              cu_seqlens_q,
              cu_seqlens_k,
              ctx.max_seqlen_q,
-@@ -1057,7 +1055,7 @@ def flash_attn_qkvpacked_func(
+@@ -1057,7 +1065,7 @@ def flash_attn_qkvpacked_func(
              pattern (negative means that location was dropped, nonnegative means it was kept).
      """
      if (
@@ -1125,7 +1142,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          and not return_attn_probs
          and dropout_p == 0.0
          and not (torch.is_grad_enabled() and qkv.requires_grad)
-@@ -1065,10 +1063,8 @@ def flash_attn_qkvpacked_func(
+@@ -1065,10 +1073,8 @@ def flash_attn_qkvpacked_func(
      ):
          if softmax_scale is None:
              softmax_scale = qkv.shape[-1] ** (-0.5)
@@ -1138,7 +1155,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              alibi_slopes,
              softmax_scale,
              causal,
-@@ -1154,7 +1150,7 @@ def flash_attn_kvpacked_func(
+@@ -1154,7 +1160,7 @@ def flash_attn_kvpacked_func(
              pattern (negative means that location was dropped, nonnegative means it was kept).
      """
      if (
@@ -1147,7 +1164,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
          and not return_attn_probs
          and dropout_p == 0.0
          and not (torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad))
-@@ -1162,10 +1158,9 @@ def flash_attn_kvpacked_func(
+@@ -1162,10 +1168,9 @@ def flash_attn_kvpacked_func(
      ):
          if softmax_scale is None:
              softmax_scale = q.shape[-1] ** (-0.5)
@@ -1160,7 +1177,16 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
              alibi_slopes,
              softmax_scale,
              causal,
-@@ -1285,6 +1280,21 @@ def flash_attn_func(
+@@ -1269,6 +1274,8 @@ def flash_attn_func(
+             window_size[1],
+             softcap,
+         )
++    if _is_compiling() and torch.is_grad_enabled():
++        k, v = _distinct_autograd_slots(q, k, v)
+     return FlashAttnFunc.apply(
+         q,
+         k,
+@@ -1285,6 +1292,21 @@ def flash_attn_func(
      )
  
  
@@ -1182,7 +1208,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
  def flash_attn_varlen_qkvpacked_func(
      qkv,
      cu_seqlens,
-@@ -1335,6 +1345,12 @@ def flash_attn_varlen_qkvpacked_func(
+@@ -1335,6 +1357,12 @@ def flash_attn_varlen_qkvpacked_func(
              The output of softmax (possibly with different scaling). It also encodes the dropout
              pattern (negative means that location was dropped, nonnegative means it was kept).
      """
@@ -1195,7 +1221,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
      return FlashAttnVarlenQKVPackedFunc.apply(
          qkv,
          cu_seqlens,
-@@ -1424,6 +1440,12 @@ def flash_attn_varlen_kvpacked_func(
+@@ -1424,6 +1452,12 @@ def flash_attn_varlen_kvpacked_func(
              The output of softmax (possibly with different scaling). It also encodes the dropout
              pattern (negative means that location was dropped, nonnegative means it was kept).
      """
@@ -1208,7 +1234,7 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
      return FlashAttnVarlenKVPackedFunc.apply(
          q,
          kv,
-@@ -1516,6 +1538,12 @@ def flash_attn_varlen_func(
+@@ -1516,6 +1550,14 @@ def flash_attn_varlen_func(
              The output of softmax (possibly with different scaling). It also encodes the dropout
              pattern (negative means that location was dropped, nonnegative means it was kept).
      """
@@ -1218,6 +1244,8 @@ index 8e5166bacfc3e0fe490db78ad65c4d78abf543b4..9458ec9cd97fd293c85dab69ca98695a
 +            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
 +            softmax_scale, causal, window_size, softcap, alibi_slopes, block_table,
 +        )
++    if _is_compiling() and torch.is_grad_enabled():
++        k, v = _distinct_autograd_slots(q, k, v)
      return FlashAttnVarlenFunc.apply(
          q,
          k,

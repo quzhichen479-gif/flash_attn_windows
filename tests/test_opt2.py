@@ -192,6 +192,19 @@ def test_flavor_dispatch():
         close(flash_attn_func(x, x, x), reference(x, x, x))
 
 
+def test_compiled_varlen_shared_kv():
+    q, kv = [torch.randn(9, 2, 32, device="cuda", dtype=torch.float16, requires_grad=True) for _ in range(2)]
+    cu = torch.tensor([0, 9], device="cuda", dtype=torch.int32)
+    compiled = torch.compile(flash_attn_varlen_func, backend="aot_eager", fullgraph=True)
+    out = compiled(q, kv, kv, cu, cu, 9, 9)
+    expected = reference(q[None], kv[None], kv[None])[0]
+    grad = torch.randn_like(out)
+    got = torch.autograd.grad(out, (q, kv), grad)
+    wanted = torch.autograd.grad(expected, (q, kv), grad.float())
+    for a, b in zip(got, wanted):
+        close(a, b)
+
+
 @pytest.mark.parametrize("dim", [32] if "yolo32" in version("flash-attn") else [32, 64, 96, 128, 160, 192, 256])
 def test_backward_workspace_dispatch(dim):
     q, k, v = [torch.randn(2, 37, 2, dim, device="cuda", dtype=torch.float16, requires_grad=True) for _ in range(3)]
