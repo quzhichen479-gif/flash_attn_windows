@@ -1,5 +1,72 @@
 # flash_attn_windows
 
+**opt2** 是面向 Windows x64 和 NVIDIA `sm_120` 的原生 FlashAttention 2.7.3 构建。它修复了批量解码、变长输入和训练梯度问题，并针对打包输入与部分 32 维注意力头优化了推理。已在 RTX 5070 Ti 上使用 CPython 3.11.14 和 PyTorch `2.11.0+cu130` 验证。[opt2 发布页](https://github.com/quzhichen479-gif/flash_attn_windows/releases/tag/v2.7.3-win-sm120-opt2)
+
+## 安装 opt2
+
+| wheel | 注意力头维度 | 下载 | SHA-256 |
+| --- | --- | --- | --- |
+| 完整版，112.6 MiB | `1–256` | [sm120.opt2](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.opt2-cp311-cp311-win_amd64.whl) | `6141e447e9c62962a4220da3caa7eed00c5f55ad4c743fd25d60549fba0d5524` |
+| YOLOv13 轻量版，13.3 MiB | `1–32` | [sm120.yolo32opt2](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.yolo32opt2-cp311-cp311-win_amd64.whl) | `d56564ccd9c691d7baa9b01e14548c3716ce73bf18165507fea35b4c91d434d5` |
+
+两种 wheel 均包含 `sm_120` 原生设备代码和 `compute_120` PTX，支持 FP16 和 BF16。RTX 5070 Ti 上，头维度大于 192 的反向计算要求 `dropout_p=0`。在已经安装匹配 PyTorch 的环境中，从下载目录运行以下命令。选择轻量版时换成对应文件名。[校验和清单](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/SHA256SUMS.txt)
+
+```powershell
+python -m pip install --no-deps ".\flash_attn-2.7.3+cu130.torch2.11.sm120.opt2-cp311-cp311-win_amd64.whl"
+python -c "import torch, flash_attn_2_cuda as ext; print(torch.__version__, torch.cuda.get_device_name(), ext.__file__)"
+```
+
+## 修复与优化
+
+- 修正单 token 批量 GQA 推理的批次步长。变长 GQA 允许同一批次中出现零长度查询。
+- 修正 `torch.compile` 下 Q、K、V 复用同一张量时遗漏梯度，以及无 dropout 时 RNG 元数据与实际输出形状不一致的问题。Dropout 反向使用前向保存的 RNG 状态。
+- 修复去填充时重复索引的梯度累加、空序列以及重叠掩码的计数。反向工作区偏移使用 64 位运算，KV-cache 在分配和启动内核前检查参数。
+- QKV/KV 打包推理直接在 C++ 中取得张量视图。变长推理在只请求输出时省去辅助张量。FP16、`head_dim=32` 的部分自注意力形状使用实测选定的 32 行分块。
+
+完整版通过 26 项回归检查，轻量版通过 20 项。测试覆盖各发布维度的反向计算、FP32 参考对照、混有空行的 GQA、掩码与 ALiBi、共享输入的编译态梯度等。宽偏移修复通过源码核对与常规尺寸回归验证，大显存极限尺寸尚未实测。[回归用例](./tests/test_opt2.py)
+
+## 实测性能
+
+对照双方为**已发布的优化版 opt1**和 opt2 完整版。下表来自同一块 RTX 5070 Ti 上的 15 轮交替配对测量。每次切换进程后先预热，计时使用相同的块长度。倍数是每一对的 `opt1 耗时 / opt2 耗时` 的中位数，大于 1 表示 opt2 更快。四分位区间反映轮间波动。GPU 在测量时也有其他负载。
+
+| FP16 场景 | 配对中位加速 | 四分位区间 | opt2 较快轮次 |
+| --- | ---: | ---: | ---: |
+| P4 稠密 `(4,400,2,32)` | 1.00× | 0.76–1.15 | 7/15 |
+| P5 稠密 `(1,400,4,32)` | 0.94× | 0.67–1.01 | 6/15 |
+| P5 稠密 `(8,400,4,32)` | 0.84× | 0.70–1.07 | 6/15 |
+| 稠密 `(1,256,4,32)` | 1.01× | 0.92–1.18 | 8/15 |
+| QKV 打包 `(1,128,3,2,32)` | 1.27× | 0.96–1.49 | 11/15 |
+| 变长，4 段共 322 个 token | 2.04× | 1.17–3.59 | 12/15 |
+| 稠密 `(4,1024,8,32)` | 1.00× | 1.00–1.03 | 10/15 |
+| P4 前向与反向 | 0.95× | 0.70–0.98 | 2/15 |
+| CUDA Graph `(1,256,4,32)` | 1.27× | 1.20–2.53 | 15/15 |
+| CUDA Graph `(8,400,4,32)` | 1.21× | 1.13–1.21 | 15/15 |
+| YOLOv13n 原生 `predict`，单图 | 0.98× | 0.90–1.09 | 7/15 |
+
+CUDA Graph 两行用 CUDA Event 计量捕获后的 GPU 运算。其余行计量同步墙钟时间。YOLOv13n 使用同一权重、同一张预先读入的 `bus.jpg`、方形 `640×640` 输入、FP16 和 batch 1，包含预处理、模型前向和后处理。两版的 6 个检测框、类别及置信度完全一致。整模型配对结果为 **0.98×**，本次数据未显示稳定的整模型加速，也未达到相对 opt1 的 100× 目标。[正式逐轮样本](./benchmarks/results/rtx5070ti-opt2.json) · [短计时块试测](./benchmarks/results/rtx5070ti-opt2-short.json)
+
+## 从源码构建与复测
+
+构建需要 Visual Studio 2022 x64 C++ Build Tools、CUDA Toolkit（实测 13.3）、目标 Python 环境、`ninja`、`wheel`、`setuptools` 和 `packaging`。脚本从固定的 FlashAttention 提交 `89c5a7dd` 和 CUTLASS 提交 `c506e167` 开始，依次应用 opt1 和 opt2 补丁。传入 `-SourceDir` 时也会核对版本和受补丁影响的文件内容。工作区有冲突时会指出文件并停止。[构建脚本](./build_win_sm120.ps1) · [上游源码](https://github.com/Dao-AILab/flash-attention/tree/89c5a7dd4e6a8644575bd0c04a286f48c42763ec) · [opt1 补丁](./flash-attn-v2.7.3-win-sm120-opt.patch) · [opt2 增量补丁](./flash-attn-sm120-opt1-to-opt2.patch)
+
+```powershell
+# 按需选择完整版或轻量版
+.\build_win_sm120.ps1 -PythonExe python -MaxJobs 3
+.\build_win_sm120.ps1 -PythonExe python -HeadDims 32 -MaxJobs 3
+
+# 在已安装目标 wheel 的环境中运行回归测试
+python -m pytest -q tests/test_opt2.py
+
+# $oldWheel、$newWheel 和 $yolov13 指向本地的两个 wheel 和原版 YOLOv13 检出
+python benchmarks/compare_wheels.py --baseline $oldWheel --candidate $newWheel --yolov13 $yolov13 --rounds 15 --output results.json
+```
+
+比较脚本会隔离加载两个包，保存运行环境、权重与图像哈希、预测结果和逐轮耗时。[测量脚本](./benchmarks/compare_wheels.py)
+
+<details>
+<summary>历史版本 opt1 的构建、下载与性能记录</summary>
+
+
 面向 **Windows x64** 与 **NVIDIA Blackwell 消费级架构（`sm_120`，如 RTX 5070 Ti / RTX 5080 / RTX 5090）** 的 **FlashAttention 2.7.3** 原生优化构建。
 
 本项目在原生 Windows CUDA 扩展 `flash_attn_2_cuda.cp311-win_amd64.pyd` 的基础上，系统修复了上游 v2.7.3 及早期移植版中存在的 **11 项功能与崩溃缺陷**，并针对 `sm_120` 架构（99 KB opt-in 共享内存）重构了前/反向 CUDA 内核配置与 C++ 零开销推理快路径，原生兼容 **YOLOv13**、**ViT**、**RT-DETR**、**Diffusion** 与主流 **LLM**（支持全部 `head_dim <= 256`）。
@@ -134,6 +201,8 @@ model.predict("ultralytics/assets/bus.jpg", device=0, imgsz=640, save=False)
 - `MAX_JOBS` / `NVCC_THREADS`：控制并行编译任务数（建议 32 GB 内存机器设 `MAX_JOBS=4..5, NVCC_THREADS=1`）
 
 ---
+
+</details>
 
 ## 许可证
 

@@ -35,14 +35,14 @@ def worker(package, yolov13):
     training = [x.detach().requires_grad_() for x in p4]
     dout = torch.randn_like(training[0])
     cases = {
-        "dense_p4": (lambda: flash_attn_func(*p4), 32),
-        "dense_p5": (lambda: flash_attn_func(*p5), 32),
-        "dense_p5_b8": (lambda: flash_attn_func(*batch8), 24),
-        "dense_aligned": (lambda: flash_attn_func(*aligned), 32),
-        "packed": (lambda: flash_attn_qkvpacked_func(packed), 32),
-        "varlen": (lambda: flash_attn_varlen_func(*ragged, cu, cu, 128, 128), 32),
-        "dense_1024": (lambda: flash_attn_func(*long), 8),
-        "forward_backward_p4": (lambda: torch.autograd.grad(flash_attn_func(*training), training, dout), 8),
+        "dense_p4": (lambda: flash_attn_func(*p4), 1024),
+        "dense_p5": (lambda: flash_attn_func(*p5), 1024),
+        "dense_p5_b8": (lambda: flash_attn_func(*batch8), 512),
+        "dense_aligned": (lambda: flash_attn_func(*aligned), 1024),
+        "packed": (lambda: flash_attn_qkvpacked_func(packed), 1024),
+        "varlen": (lambda: flash_attn_varlen_func(*ragged, cu, cu, 128, 128), 512),
+        "dense_1024": (lambda: flash_attn_func(*long), 128),
+        "forward_backward_p4": (lambda: torch.autograd.grad(flash_attn_func(*training), training, dout), 64),
     }
     graphs = {}
     ops_per_graph = 16
@@ -59,7 +59,7 @@ def worker(package, yolov13):
             torch.testing.assert_close(captured, expected)
             graph_name = "gpu_" + name
             graphs[graph_name] = (graph, captured)
-            cases[graph_name] = (graph.replay, 4)
+            cases[graph_name] = (graph.replay, 32)
     boxes = None
     model_input = None
     if yolov13:
@@ -84,7 +84,7 @@ def worker(package, yolov13):
             return model.predict(image, device=device, imgsz=640, rect=False, half=True, verbose=False, save=False)
 
         boxes = predict()[0].boxes.data.cpu().tolist()
-        cases["yolov13n_predict"] = (predict, 3)
+        cases["yolov13n_predict"] = (predict, 5)
 
     def send(value):
         print("RESULT " + json.dumps(value, allow_nan=False), flush=True)
@@ -99,6 +99,9 @@ def worker(package, yolov13):
             break
         fn, count = cases[name]
         with torch.inference_mode(name != "forward_backward_p4"):
+            # The preceding block may have run in the other process's CUDA context.
+            for _ in range(max(1, count // 4)):
+                fn()
             torch.cuda.synchronize()
             if name in graphs:
                 start_event = torch.cuda.Event(enable_timing=True)
@@ -184,13 +187,17 @@ def compare(args):
     for case, values in samples.items():
         base, new = (statistics.median(values[k]) for k in wheels)
         gains = [a / b for a, b in zip(values["baseline"], values["candidate"])]
-        summary[case] = dict(baseline_us=base, candidate_us=new, ratio=base / new,
+        paired = statistics.median(gains)
+        quartiles = statistics.quantiles(gains, n=4, method="inclusive") if len(gains) > 1 else gains * 3
+        summary[case] = dict(baseline_us=base, candidate_us=new, ratio_of_medians=base / new,
+                             paired_ratio=paired, paired_iqr=[quartiles[0], quartiles[2]],
                              paired_faster=sum(g > 1 for g in gains), pairs=len(gains))
-        print(f"{case:22s} {base:10.2f} -> {new:10.2f} us  {base / new:.3f}x")
+        print(f"{case:22s} {base:10.2f} -> {new:10.2f} us  paired {paired:.3f}x")
     data = dict(unit="us per operation; gpu_* uses CUDA events around graph replays, other rows use synchronized wall time", rounds=args.rounds,
-                warmup_blocks=1, metadata=metadata, summary=summary, samples=samples)
+                warmup_blocks=1, per_block_warmup="max(1, count // 4)", operations_per_graph=16,
+                metadata=metadata, summary=summary, samples=samples)
     if args.output:
-        args.output.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        args.output.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
