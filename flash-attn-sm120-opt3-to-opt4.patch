@@ -1,0 +1,470 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -5,6 +5,8 @@
+ // Include these 2 headers instead of torch/extension.h since we don't need all of the torch headers.
+ #include <torch/python.h>
+ #include <torch/nn/functional.h>
++#include <ATen/MemoryOverlap.h>
++#include <cmath>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <c10/cuda/CUDAStream.h>
+ #include <ATen/cuda/CUDAGeneratorImpl.h>  // For at::Generator and at::PhiloxCudaState
+@@ -1362,6 +1364,66 @@
+     return { dq, dk, dv, softmax_d };
+ }
+ 
++// Pack each addressed row, or scatter its appended tokens back to the caller's cache.
++void copy_kvcache_rows(const at::Tensor &k, const at::Tensor &v,
++                       const at::Tensor &packed_k, const at::Tensor &packed_v,
++                       const int *lengths, const int *rows, int *relative_lengths,
++                       int new_tokens, bool write_back, cudaStream_t stream);
++
++void launch_short_decode(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
++                         const at::Tensor *k, const at::Tensor *v, const int *lengths,
++                         int uniform, int left, float scale, const at::Tensor &out, cudaStream_t stream);
++
++// Return None outside this specialization so the full entry handles validation,
++// arbitrary lengths, optional features and unsupported build configurations.
++c10::optional<at::Tensor> short_decode(
++        const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
++        const c10::optional<at::Tensor> &k, const c10::optional<at::Tensor> &v,
++        const c10::optional<at::Tensor> &lengths, const c10::optional<int64_t> &uniform,
++        int left, float scale) {
++    if (!(scale > 0.f) || !std::isfinite(scale) || q.dim() != 4 || q.size(1) != 1 ||
++        !q.is_cuda() || q.stride(-1) != 1 || q.is_neg() ||
++        (q.scalar_type() != at::kHalf && q.scalar_type() != at::kBFloat16) ||
++        kc.dim() != 4 || kc.sizes() != vc.sizes() || k.has_value() != v.has_value()) { return {}; }
++    const int64_t b = q.size(0), h = q.size(2), d = q.size(3), hk = kc.size(2), capacity = kc.size(1);
++    const int64_t used = uniform.value_or(capacity);
++    if (b <= 0 || b > 65535 || h <= 0 || h > INT_MAX || hk <= 0 || h % hk || d <= 0 ||
++        d > 128 || d % 8 == 0 || kc.size(0) < b || kc.size(3) != d || capacity > INT_MAX || capacity < int(k.has_value()) ||
++        (uniform && (lengths || used < 0 || used > capacity - int(k.has_value()))) ||
++        (!uniform && !lengths && k) || ((left < 0 || left >= 256) &&
++            (lengths ? capacity : used + int(k.has_value())) > 256)) { return {}; }
++    auto compatible = [&](const at::Tensor &t) {
++        return t.device() == q.device() && t.scalar_type() == q.scalar_type() && t.stride(-1) == 1 && !t.is_neg();
++    };
++    if (!compatible(kc) || !compatible(vc) || (lengths && (lengths->device() != q.device() ||
++        lengths->scalar_type() != at::kInt || !lengths->is_contiguous() ||
++        lengths->dim() != 1 || lengths->size(0) != b))) { return {}; }
++    if (k) {
++        // A direct write must not change another head's input before it is read.
++        if (k->sizes() != at::IntArrayRef({b, 1, hk, d}) || v->sizes() != k->sizes() ||
++            !compatible(*k) || !compatible(*v) || !kc.is_contiguous() || !vc.is_contiguous() ||
++            kc.is_alias_of(vc) || kc.requires_grad() || vc.requires_grad() || k->requires_grad() || v->requires_grad()) {
++            return {};
++        }
++        for (const at::Tensor *source : {&q, &*k, &*v}) {
++            if (source->is_alias_of(kc) || source->is_alias_of(vc)) { return {}; }
++        }
++    }
++    at::cuda::CUDAGuard device_guard{q.device()};
++    auto [major, minor] = get_compute_capability(q.get_device());
++    if (major != 12 || minor != 0) { return {}; }
++    HEADDIM_SWITCH(d, [&] { (void)kHeadDim; });  // honor the wheel's enabled head dimensions
++    auto out = torch::empty({b, 1, h, (d + 7) / 8 * 8}, q.options()).narrow(3, 0, d);
++    if (k) {
++        torch::autograd::impl::bump_version(kc);
++        torch::autograd::impl::bump_version(vc);
++    }
++    launch_short_decode(q, kc, vc, k ? &*k : nullptr, v ? &*v : nullptr,
++                        lengths ? lengths->data_ptr<int>() : nullptr, int(used), left, scale, out,
++                        at::cuda::getCurrentCUDAStream(q.get_device()).stream());
++    return out;
++}
++
+ template<bool ReturnLSE>
+ auto
+ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_heads x head_size
+@@ -1467,11 +1529,32 @@
+         CHECK_SHAPE(block_table, batch_size, max_num_blocks_per_seq);
+     }
+ 
+-    at::Tensor q_padded, kcache_padded, vcache_padded;
++    // Validate against the caller's capacity. For unaligned heads, prepare only
++    // the addressed rows and keep absolute positions when rotary/left padding needs them.
++    const bool pack_rows = head_size_og % 8 != 0 && cc_major == 12 && cc_minor == 0 &&
++        softmax_scale > 0.f && std::isfinite(softmax_scale) &&
++        !paged_KV && seqlens_k_.has_value() && kcache.numel() >= 131072 && !kcache.is_neg() && !vcache.is_neg() &&
++        (!k_.has_value() || (k_->dim() == 4 && !kcache.requires_grad() && !vcache.requires_grad() &&
++            !k_->requires_grad() && !v_->requires_grad() &&
++            at::get_overlap_status(kcache, vcache) == at::MemOverlapStatus::No));
++    int work_length = seqlen_k;
++    if (pack_rows && query_length > 0 && window_size_left >= 0 && !leftpad_k_.has_value() &&
++        !rotary_cos_.has_value() && !alibi_slopes_.has_value()) {
++        // The union of the query windows and all append destinations ends at the last new key.
++        const int64_t span = std::max<int64_t>(int64_t(query_length) + window_size_left, k_ ? k_->size(1) : 0);
++        work_length = static_cast<int>(std::min<int64_t>(seqlen_k, span));
++    }
++    at::Tensor q_padded, kcache_padded, vcache_padded, relative_lengths;
+     if (head_size_og % 8 != 0) {
+         q_padded = torch::nn::functional::pad(q, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
+-        kcache_padded = torch::nn::functional::pad(kcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
+-        vcache_padded = torch::nn::functional::pad(vcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
++        if (pack_rows) {
++            kcache_padded = torch::empty({batch_size, work_length, num_heads_k, (head_size_og + 7) / 8 * 8}, q.options());
++            vcache_padded = torch::empty_like(kcache_padded);
++            if (work_length < seqlen_k) { relative_lengths = torch::empty({batch_size}, q.options().dtype(at::kInt)); }
++        } else {
++            kcache_padded = torch::nn::functional::pad(kcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
++            vcache_padded = torch::nn::functional::pad(vcache, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og % 8}));
++        }
+     } else {
+         q_padded = q;
+         kcache_padded = kcache;
+@@ -1498,7 +1581,7 @@
+     const int head_size = round_multiple(head_size_og, 8);
+     const int head_size_rounded = head_size <= 192 ? round_multiple(head_size, 32) : 256;
+     const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
+-    const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
++    const int seqlen_k_rounded = round_multiple(work_length, 128);
+ 
+     auto opts = q.options();
+ 
+@@ -1510,7 +1593,7 @@
+     Flash_fwd_params params;
+     set_params_fprop(params,
+                      batch_size,
+-                     seqlen_q, seqlen_k,
++                     seqlen_q, work_length,
+                      seqlen_q_rounded, seqlen_k_rounded,
+                      num_heads, num_heads_k,
+                      head_size, head_size_rounded,
+@@ -1617,7 +1700,7 @@
+     // Keep references to these tensors to extend their lifetime
+     at::Tensor softmax_lse_accum, out_accum;
+     std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+-        params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
++        params, batch_size, num_heads, head_size, work_length, seqlen_q,
+         head_size_rounded, /*dropout*/ 0.f, num_splits, get_num_sm(input_device.index()), opts);
+ 
+     if (paged_KV) {
+@@ -1630,6 +1713,19 @@
+     set_params_alibi(params, alibi_slopes_, batch_size, num_heads, input_device);
+ 
+     auto stream = at::cuda::getCurrentCUDAStream(input_device.index()).stream();
++    const int *original_lengths = params.cu_seqlens_k;
++    const int *original_rows = params.cache_batch_idx;
++    if (pack_rows && seqlen_q > 0) {
++        if (k_.has_value()) {
++            at::assert_no_internal_overlap(kcache);
++            at::assert_no_internal_overlap(vcache);
++        }
++        auto *rebased = relative_lengths.defined() ? relative_lengths.data_ptr<int>() : nullptr;
++        copy_kvcache_rows(kcache, vcache, kcache_padded, vcache_padded, original_lengths, original_rows,
++                          rebased, params.seqlen_knew, false, stream);
++        if (rebased) { params.cu_seqlens_k = rebased; }
++        params.cache_batch_idx = nullptr;  // the packed cache already follows query-batch order
++    }
+     // Only split kernel supports appending to KV cache, or indexing to the cache with cache_batch_idx,
+     // or paged KV cache
+     if (seqlen_q == 0) {
+@@ -1644,7 +1740,14 @@
+     if (head_size_og % 8 != 0) {
+         out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
+         if (out_.has_value()) { out_.value().copy_(out); }
+-        if (k_.has_value()) {
++        if (pack_rows && k_.has_value()) {
++            torch::autograd::impl::bump_version(kcache);
++            torch::autograd::impl::bump_version(vcache);
++            if (seqlen_q > 0 && params.seqlen_knew > 0) {
++                copy_kvcache_rows(kcache, vcache, kcache_padded, vcache_padded, original_lengths, original_rows,
++                                  nullptr, params.seqlen_knew, true, stream);
++            }
++        } else if (!pack_rows && k_.has_value()) {
+             // It's expensive to copy the KV cache here for the case where head size not divisible by 8,
+             // but we don't expect to get this case in practice. This is just so that the code works for that case.
+             kcache.copy_(kcache_padded.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)}));
+@@ -1675,4 +1778,5 @@
+     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+     m.def("fwd_kvcache", &mha_fwd_kvcache<true>, "Forward pass, with KV-cache");
+     m.def("fwd_kvcache_inference", &mha_fwd_kvcache<false>, "Output-only forward pass, with KV-cache");
+-}
++    m.def("short_decode", &short_decode, "Output-only single-query decode on a bounded KV interval");
++}
+diff --git a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+--- a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
++++ b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+@@ -20,8 +20,12 @@
+         run_vision_tile<128, true>(params, stream);
+         return true;
+     }
+-    // The batch-one four-head P5 shape also benefits from more query tiles.
+-    if (tokens == 400 && ((params.b == 1 && params.h == 4) || groups == 32 || groups == 64)) {
++    // Batch-one P5 has only four heads. Span its 400 keys in two column tiles.
++    if (tokens == 400 && params.b == 1 && params.h == 4) {
++        run_vision_tile<256, false>(params, stream);
++        return true;
++    }
++    if (tokens == 400 && (groups == 32 || groups == 64)) {
+         run_vision_tile<64, false>(params, stream);
+         return true;
+     }
+diff --git a/csrc/flash_attn/src/flash_kvcache_copy.cu b/csrc/flash_attn/src/flash_kvcache_copy.cu
+new file mode 100644
+--- /dev/null
++++ b/csrc/flash_attn/src/flash_kvcache_copy.cu
+@@ -0,0 +1,185 @@
++// Dense FP16/BF16 cache copies and bounded single-token decode for unaligned heads.
++#include <ATen/core/Tensor.h>
++#include <c10/cuda/CUDAException.h>
++#include <cutlass/numeric_types.h>
++#include <cuda_runtime.h>
++#include <math_constants.h>
++#include <algorithm>
++#include <cstdint>
++
++namespace {
++struct CacheView {
++    uint16_t *data;
++    int64_t batch_stride, row_stride, head_stride;
++
++    __device__ uint16_t *head(int b, int t, int h) const {
++        return data + b * batch_stride + t * row_stride + h * head_stride;
++    }
++};
++
++CacheView view(const at::Tensor &t) {
++    return {static_cast<uint16_t *>(t.data_ptr()), t.stride(0), t.stride(1), t.stride(2)};
++}
++
++constexpr int threads = 128;
++
++template<bool WriteBack>
++__global__ void copy_rows(CacheView k, CacheView v, CacheView pk, CacheView pv,
++                          const int *lengths, const int *rows, int *relative_lengths,
++                          int cache_rows, int capacity, int work_length, int heads,
++                          int dim, int padded_dim, int new_tokens) {
++    const int b = blockIdx.x;
++    const int row = rows ? rows[b] : b;
++    const int used = lengths[b];
++    if (row < 0 || row >= cache_rows || used < 0 || used > capacity - new_tokens) {
++        if (!WriteBack && relative_lengths && blockIdx.y == 0 && threadIdx.x == 0) { relative_lengths[b] = 0; }
++        return;
++    }
++    const int end = used + new_tokens;
++    const int base = max(0, end - work_length);
++    const int first = WriteBack ? used : base;
++    if (!WriteBack && relative_lengths && blockIdx.y == 0 && threadIdx.x == 0) {
++        relative_lengths[b] = used - base;
++    }
++    const int lane = threadIdx.x % 32;
++    const int64_t count = int64_t(end - first) * heads;
++    for (int64_t i = blockIdx.y * (threads / 32) + threadIdx.x / 32; i < count;
++         i += gridDim.y * (threads / 32)) {
++        const int token = first + int(i / heads);
++        const int h = int(i % heads);
++        auto *src_k = k.head(row, token, h);
++        auto *src_v = v.head(row, token, h);
++        auto *aligned_k = pk.head(b, token - base, h);
++        auto *aligned_v = pv.head(b, token - base, h);
++        for (int d = lane; d < (WriteBack ? dim : padded_dim); d += 32) {
++            if constexpr (WriteBack) {
++                src_k[d] = aligned_k[d];
++                src_v[d] = aligned_v[d];
++            } else {
++                aligned_k[d] = d < dim ? src_k[d] : 0;
++                aligned_v[d] = d < dim ? src_v[d] : 0;
++            }
++        }
++    }
++}
++}  // namespace
++
++void copy_kvcache_rows(const at::Tensor &k, const at::Tensor &v,
++                       const at::Tensor &packed_k, const at::Tensor &packed_v,
++                       const int *lengths, const int *rows, int *relative_lengths,
++                       int new_tokens, bool write_back, cudaStream_t stream) {
++    const int work_length = int(packed_k.size(1));
++    const int heads = int(k.size(2));
++    const int64_t items = int64_t(write_back ? new_tokens : work_length) * heads;
++    const int blocks = int(std::min<int64_t>(128, std::max<int64_t>(1, (items + threads / 32 - 1) / (threads / 32))));
++    const dim3 grid(static_cast<unsigned>(packed_k.size(0)), blocks);
++    auto launch = [&](auto kernel) {
++        kernel<<<grid, threads, 0, stream>>>(view(k), view(v), view(packed_k), view(packed_v),
++            lengths, rows, relative_lengths, int(k.size(0)), int(k.size(1)), work_length, heads,
++            int(k.size(3)), int(packed_k.size(3)), new_tokens);
++    };
++    if (write_back) { launch(copy_rows<true>); } else { launch(copy_rows<false>); }
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++namespace {
++constexpr int decode_warps = 8;
++constexpr int max_keys = 256;
++
++template<typename Element, int HeadDim>
++__global__ void decode_one(CacheView q, CacheView kc, CacheView vc, CacheView k, CacheView v,
++                           CacheView out, const int *lengths, int uniform, int capacity,
++                           int groups, int dim, int left, float scale) {
++    // One CTA per query head. Read a new token directly from K/V so all GQA heads
++    // can attend to it independently; only the first head of the group updates the cache.
++    const int b = blockIdx.y, h = blockIdx.x, kh = h / groups;
++    const int used = lengths ? lengths[b] : uniform;
++    const bool append = k.data != nullptr;
++    if (used < 0 || used > capacity - int(append)) { return; }
++    const int end = used + int(append);
++    const int count = left >= 0 && left < max_keys ? min(end, left + 1) : end;
++    const int first = end - count;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    if (append && h % groups == 0 && threadIdx.x < dim) {
++        kc.head(b, used, kh)[threadIdx.x] = k.head(b, 0, kh)[threadIdx.x];
++        vc.head(b, used, kh)[threadIdx.x] = v.head(b, 0, kh)[threadIdx.x];
++    }
++    __shared__ float weights[max_keys];
++    __shared__ float partial[decode_warps][HeadDim];
++    __shared__ float denominator;
++    float query[HeadDim / 32];
++    #pragma unroll
++    for (int j = 0; j < HeadDim / 32; ++j) {
++        const int d = j * 32 + lane;
++        query[j] = d < dim ? float(reinterpret_cast<const Element *>(q.head(b, 0, h))[d]) : 0.f;
++    }
++    for (int t = warp; t < count; t += decode_warps) {
++        const int token = first + t;
++        const auto *key = reinterpret_cast<const Element *>(
++            append && token == used ? k.head(b, 0, kh) : kc.head(b, token, kh));
++        float dot = 0.f;
++        #pragma unroll
++        for (int j = 0; j < HeadDim / 32; ++j) {
++            const int d = j * 32 + lane;
++            if (d < dim) { dot = fmaf(query[j], float(key[d]), dot); }
++        }
++        #pragma unroll
++        for (int step = 16; step; step >>= 1) { dot += __shfl_down_sync(0xffffffff, dot, step); }
++        if (lane == 0) { weights[t] = dot * scale; }
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float peak = -CUDART_INF_F;
++        for (int t = lane; t < count; t += 32) { peak = fmaxf(peak, weights[t]); }
++        #pragma unroll
++        for (int step = 16; step; step >>= 1) { peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, step)); }
++        float sum = 0.f;
++        for (int t = lane; t < count; t += 32) {
++            const float weight = expf(weights[t] - (peak == -CUDART_INF_F ? 0.f : peak));
++            sum += weight;
++            weights[t] = float(Element(weight));  // same input precision as the FlashAttention P·V product
++        }
++        #pragma unroll
++        for (int step = 16; step; step >>= 1) { sum += __shfl_down_sync(0xffffffff, sum, step); }
++        if (lane == 0) { denominator = sum; }
++    }
++    __syncthreads();
++    float acc[HeadDim / 32] = {};
++    for (int t = warp; t < count; t += decode_warps) {
++        const int token = first + t;
++        const auto *value = reinterpret_cast<const Element *>(
++            append && token == used ? v.head(b, 0, kh) : vc.head(b, token, kh));
++        #pragma unroll
++        for (int j = 0; j < HeadDim / 32; ++j) {
++            const int d = j * 32 + lane;
++            if (d < dim) { acc[j] = fmaf(weights[t], float(value[d]), acc[j]); }
++        }
++    }
++    #pragma unroll
++    for (int j = 0; j < HeadDim / 32; ++j) { partial[warp][j * 32 + lane] = acc[j]; }
++    __syncthreads();
++    if (threadIdx.x < dim) {
++        float sum = 0.f;
++        #pragma unroll
++        for (int w = 0; w < decode_warps; ++w) { sum += partial[w][threadIdx.x]; }
++        reinterpret_cast<Element *>(out.head(b, 0, h))[threadIdx.x] =
++            Element(denominator == 0.f ? 0.f : sum / denominator);
++    }
++}
++}  // namespace
++
++void launch_short_decode(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
++                         const at::Tensor *k, const at::Tensor *v, const int *lengths,
++                         int uniform, int left, float scale, const at::Tensor &out, cudaStream_t stream) {
++    const dim3 grid(static_cast<unsigned>(q.size(2)), static_cast<unsigned>(q.size(0)));
++    auto launch = [&](auto element) {
++        using T = decltype(element);
++        auto kernel = q.size(3) <= 64 ? decode_one<T, 64> : decode_one<T, 128>;
++        kernel<<<grid, 32 * decode_warps, 0, stream>>>(view(q), view(kc), view(vc),
++            k ? view(*k) : CacheView{}, v ? view(*v) : CacheView{}, view(out), lengths,
++            uniform, int(kc.size(1)), int(q.size(2) / kc.size(2)), int(q.size(3)), left, scale);
++    };
++    if (q.scalar_type() == at::kHalf) { launch(cutlass::half_t{}); }
++    else { launch(cutlass::bfloat16_t{}); }
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -56,6 +56,7 @@
+ 
+ _HAS_PACKED_INFERENCE = hasattr(flash_attn_gpu, "fwd_qkvpacked_inference")
+ _KV_CACHE_OUTPUT_ONLY = getattr(flash_attn_gpu, "fwd_kvcache_inference", None)
++_SHORT_DECODE = getattr(flash_attn_gpu, "short_decode", None)
+ _HAS_VARLEN_INFERENCE = hasattr(flash_attn_gpu, "varlen_fwd_inference")
+ _HAS_FWD_INFERENCE = hasattr(flash_attn_gpu, "fwd_inference")
+ _torch_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+@@ -1693,22 +1694,43 @@
+     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+     if softmax_scale is None:
+         softmax_scale = q.shape[-1] ** (-0.5)
+-    if isinstance(cache_seqlens, int):
++    uniform = isinstance(cache_seqlens, int)
++    if (_SHORT_DECODE is not None and q.ndim == 4 and q.shape[1] == 1 and q.shape[-1] % 8
++            and not return_softmax_lse and num_splits in (0, 1) and block_table is None
++            and cache_batch_idx is None and cache_leftpad is None and alibi_slopes is None
++            and rotary_cos is None and rotary_sin is None and softcap == 0.0
++            and isinstance(window_size[1], int)
++            and (uniform or cache_seqlens is None or isinstance(cache_seqlens, torch.Tensor))):
++        out = _SHORT_DECODE(q, k_cache, v_cache, k, v, None if uniform else cache_seqlens,
++                            cache_seqlens if uniform else None, window_size[0], softmax_scale)
++        if out is not None:
++            return out
++    if uniform or (cache_seqlens is None and k is None and v is None
++                   and block_table is None and cache_leftpad is None and window_size[0] >= 0):
+         capacity = k_cache.shape[1] if block_table is None else block_table.shape[1] * k_cache.shape[1]
++        used = cache_seqlens if uniform else capacity
+         new_tokens = 0 if k is None else k.shape[1]
+-        if cache_seqlens < 0 or cache_seqlens + new_tokens > capacity:
++        end = used + new_tokens
++        if used < 0 or end > capacity:
+             raise ValueError("cache_seqlens and appended KV must fit within cache capacity")
++        # With bottom-right alignment, query zero is centered at end - q_len.
++        # Keep every visible key and every append destination in the original storage.
+         if (_KV_CACHE_OUTPUT_ONLY is not None and block_table is None
+-                and k is None and v is None and cache_leftpad is None):
+-            # A uniform, read-only dense cache is a pair of strided views. This
+-            # also makes split selection and head padding use the active length.
+-            if cache_seqlens < capacity:
++                and cache_leftpad is None and rotary_cos is None and rotary_sin is None
++                and alibi_slopes is None and softmax_scale > 0.0
++                and (k is None) == (v is None)):
++            q_len = q.shape[1]
++            left = window_size[0]
++            start = min(used, max(0, end - q_len - left)) if left >= 0 else 0
++            # The native append entry also validates Q against physical capacity.
++            stop = min(capacity, max(end, q_len)) if k is not None else end
++            if start or stop < capacity:
+                 if k_cache.shape != v_cache.shape:
+                     raise RuntimeError("vcache must have the same shape as kcache")
+-                k_cache = k_cache.narrow(1, 0, cache_seqlens)
+-                v_cache = v_cache.narrow(1, 0, cache_seqlens)
+-            cache_seqlens = None
+-        else:
++                k_cache = k_cache.narrow(1, start, stop - start)
++                v_cache = v_cache.narrow(1, start, stop - start)
++            cache_seqlens = None if k is None else used - start
++        if isinstance(cache_seqlens, int):
+             cache_seqlens = torch.full(
+                 (q.shape[0],), cache_seqlens, dtype=torch.int32, device=q.device
+             )
+diff --git a/setup.py b/setup.py
+--- a/setup.py
++++ b/setup.py
+@@ -215,7 +215,7 @@
+ 
+     head_dims = selected_head_dims()
+     hdim_defines = [f"-DFLASHATTENTION_ENABLE_HDIM_{d}" for d in head_dims]
+-    cuda_sources = ["csrc/flash_attn/flash_api.cpp"]
++    cuda_sources = ["csrc/flash_attn/flash_api.cpp", "csrc/flash_attn/src/flash_kvcache_copy.cu"]
+     if "32" in head_dims:
+         cuda_sources.append("csrc/flash_attn/src/flash_fwd_sm120_vision.cu")
+     for prefix in (

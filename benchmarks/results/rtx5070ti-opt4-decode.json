@@ -1,0 +1,361 @@
+{
+  "unit": "us per operation; gpu_* uses CUDA events around graph replays, other rows use synchronized wall time",
+  "rounds": 15,
+  "warmup_blocks": 1,
+  "per_block_warmup": "max(1, count // 4)",
+  "operations_per_graph": 16,
+  "metadata": {
+    "baseline": {
+      "version": "2.7.3+cu130.torch2.11.sm120.opt2",
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "capability": [
+        12,
+        0
+      ],
+      "cuda": "13.0",
+      "python": "3.11.14",
+      "torch": "2.11.0+cu130",
+      "model_input": null,
+      "cases": {
+        "append_uniform_d60_64k": 32,
+        "append_window_d60_64k": 32,
+        "append_window_d64_64k": 32
+      },
+      "cache_allocations": {},
+      "reserve_shapes": {
+        "append_uniform_d60_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 60,
+          "initial_lengths": [
+            128,
+            128,
+            128,
+            128,
+            128,
+            128,
+            128,
+            128
+          ],
+          "window": [
+            -1,
+            -1
+          ],
+          "steps": 4
+        },
+        "append_window_d60_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 60,
+          "initial_lengths": [
+            65279,
+            65022,
+            64765,
+            64508,
+            64251,
+            63994,
+            63737,
+            63480
+          ],
+          "window": [
+            127,
+            0
+          ],
+          "steps": 4
+        },
+        "append_window_d64_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 64,
+          "initial_lengths": [
+            65279,
+            65022,
+            64765,
+            64508,
+            64251,
+            63994,
+            63737,
+            63480
+          ],
+          "window": [
+            127,
+            0
+          ],
+          "steps": 4
+        }
+      },
+      "reserve_accuracy": {
+        "append_uniform_d60_64k": {
+          "max_abs_error_vs_fp32": 0.0002544522285461426,
+          "appended_kv_exact": true
+        },
+        "append_window_d60_64k": {
+          "max_abs_error_vs_fp32": 0.00030171871185302734,
+          "appended_kv_exact": true
+        },
+        "append_window_d64_64k": {
+          "max_abs_error_vs_fp32": 0.0002662539482116699,
+          "appended_kv_exact": true
+        }
+      },
+      "boxes": null,
+      "wheel_sha256": "6141e447e9c62962a4220da3caa7eed00c5f55ad4c743fd25d60549fba0d5524"
+    },
+    "candidate": {
+      "version": "2.7.3+cu130.torch2.11.sm120.opt4",
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "capability": [
+        12,
+        0
+      ],
+      "cuda": "13.0",
+      "python": "3.11.14",
+      "torch": "2.11.0+cu130",
+      "model_input": null,
+      "cases": {
+        "append_uniform_d60_64k": 32,
+        "append_window_d60_64k": 32,
+        "append_window_d64_64k": 32
+      },
+      "cache_allocations": {},
+      "reserve_shapes": {
+        "append_uniform_d60_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 60,
+          "initial_lengths": [
+            128,
+            128,
+            128,
+            128,
+            128,
+            128,
+            128,
+            128
+          ],
+          "window": [
+            -1,
+            -1
+          ],
+          "steps": 4
+        },
+        "append_window_d60_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 60,
+          "initial_lengths": [
+            65279,
+            65022,
+            64765,
+            64508,
+            64251,
+            63994,
+            63737,
+            63480
+          ],
+          "window": [
+            127,
+            0
+          ],
+          "steps": 4
+        },
+        "append_window_d64_64k": {
+          "batch": 8,
+          "capacity": 65536,
+          "query_heads": 16,
+          "kv_heads": 4,
+          "head_dim": 64,
+          "initial_lengths": [
+            65279,
+            65022,
+            64765,
+            64508,
+            64251,
+            63994,
+            63737,
+            63480
+          ],
+          "window": [
+            127,
+            0
+          ],
+          "steps": 4
+        }
+      },
+      "reserve_accuracy": {
+        "append_uniform_d60_64k": {
+          "max_abs_error_vs_fp32": 0.0002544522285461426,
+          "appended_kv_exact": true
+        },
+        "append_window_d60_64k": {
+          "max_abs_error_vs_fp32": 0.00030171871185302734,
+          "appended_kv_exact": true
+        },
+        "append_window_d64_64k": {
+          "max_abs_error_vs_fp32": 0.0002662539482116699,
+          "appended_kv_exact": true
+        }
+      },
+      "boxes": null,
+      "wheel_sha256": "4a1c3ebb1fadf04bf7d44d6fdb2d8de36f1c2ceeaba927b935dd6817d44b70fd"
+    }
+  },
+  "summary": {
+    "append_uniform_d60_64k": {
+      "baseline_us": 4883.415625,
+      "candidate_us": 16.803125,
+      "ratio_of_medians": 290.625441696113,
+      "paired_ratio": 322.09782057780035,
+      "paired_iqr": [
+        275.0201755677051,
+        339.2816369107476
+      ],
+      "paired_faster": 15,
+      "pairs": 15
+    },
+    "append_window_d60_64k": {
+      "baseline_us": 4876.040625,
+      "candidate_us": 19.21875,
+      "ratio_of_medians": 253.71268292682925,
+      "paired_ratio": 242.47441119178322,
+      "paired_iqr": [
+        186.6121917609031,
+        362.55876652392055
+      ],
+      "paired_faster": 15,
+      "pairs": 15
+    },
+    "append_window_d64_64k": {
+      "baseline_us": 24.475,
+      "candidate_us": 24.790625,
+      "ratio_of_medians": 0.9872683726206984,
+      "paired_ratio": 0.9669975505994586,
+      "paired_iqr": [
+        0.8710940254935169,
+        1.1161553858550706
+      ],
+      "paired_faster": 6,
+      "pairs": 15
+    }
+  },
+  "samples": {
+    "append_uniform_d60_64k": {
+      "baseline": [
+        4279.278125,
+        4903.546875,
+        4969.4875,
+        4275.421875,
+        4853.1375,
+        4910.703125,
+        7835.565625,
+        5957.803125,
+        4522.1375,
+        4878.471875,
+        4912.1625,
+        7138.0375,
+        4840.396875,
+        4855.3375,
+        4883.415625
+      ],
+      "candidate": [
+        12.69375,
+        25.059375,
+        26.715625,
+        11.625,
+        14.221875,
+        17.559375,
+        12.43125,
+        18.496875,
+        13.803125,
+        14.4625,
+        13.23125,
+        28.75,
+        16.803125,
+        17.796875,
+        17.615625
+      ]
+    },
+    "append_window_d60_64k": {
+      "baseline": [
+        4851.490625,
+        4879.371875,
+        7610.190625,
+        5887.015625,
+        4839.13125,
+        4882.734375,
+        4901.021875,
+        4278.915625,
+        4852.840625,
+        4876.040625,
+        4283.009375,
+        6669.865625,
+        4836.565625,
+        4873.5125,
+        5877.996875
+      ],
+      "candidate": [
+        13.190625,
+        37.059375,
+        12.275,
+        10.946875,
+        19.21875,
+        28.55,
+        12.346875,
+        17.646875,
+        13.58125,
+        27.3625,
+        19.478125,
+        33.475,
+        24.8,
+        17.696875,
+        96.10625
+      ]
+    },
+    "append_window_d64_64k": {
+      "baseline": [
+        24.396875,
+        24.475,
+        34.071875,
+        42.459375,
+        28.021875,
+        24.265625,
+        19.3375,
+        23.325,
+        22.840625,
+        23.440625,
+        25.453125,
+        24.678125,
+        23.15625,
+        24.54375,
+        67.01875
+      ],
+      "candidate": [
+        27.740625,
+        23.15,
+        26.36875,
+        24.065625,
+        23.846875,
+        65.471875,
+        21.271875,
+        34.73125,
+        26.475,
+        24.240625,
+        153.409375,
+        24.746875,
+        24.790625,
+        23.671875,
+        25.434375
+      ]
+    }
+  }
+}

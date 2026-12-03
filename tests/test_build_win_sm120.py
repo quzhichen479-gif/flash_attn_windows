@@ -313,15 +313,15 @@ class OptionAndWheelTests(unittest.TestCase):
         return argparse.Namespace(**params)
 
     def test_label_and_dimensions(self):
-        self.assertEqual(b.parse_options(self.opts())[-1], "cu130.torch2.11.sm120.opt3")
-        self.assertEqual(b.parse_options(self.opts(head_dims="32"))[-1], "cu130.torch2.11.sm120.yolo32opt3")
+        self.assertEqual(b.parse_options(self.opts())[-1], "cu130.torch2.11.sm120.opt4")
+        self.assertEqual(b.parse_options(self.opts(head_dims="32"))[-1], "cu130.torch2.11.sm120.yolo32opt4")
         self.assertTrue(b.parse_options(self.opts(no_ptx=True))[-1].endswith(".noptx"))
         dims, archs, torch_archs, _ = b.parse_options(self.opts(
             head_dims="96,32;32", cuda_archs="120;80", torch_arch_list=None))
         self.assertEqual((dims, archs, torch_archs), ((32, 96), (80, 120), "8.0;12.0"))
         for changes in ({"head_dims": "80"}, {"cuda_archs": "75"}, {"torch_arch_list": "8.0"},
                         {"max_jobs": 0}, {"nvcc_threads": 129}, {"local_version": "cu130.torch2.11.sm120.opt2"},
-                        {"head_dims": "32", "local_version": "cu130.torch2.11.sm120.opt3"}):
+                        {"head_dims": "32", "local_version": "cu130.torch2.11.sm120.opt4"}):
             with self.subTest(changes=changes), self.assertRaises(b.BuildError):
                 b.parse_options(self.opts(**changes))
 

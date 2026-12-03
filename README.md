@@ -1,22 +1,22 @@
 # flash_attn_windows
 
-**opt2** 是面向 Windows x64 和 NVIDIA `sm_120` 的原生 FlashAttention 2.7.3 构建。它修复了批量解码、变长输入和训练梯度问题，并针对打包输入与部分 32 维注意力头优化了推理。已在 RTX 5070 Ti 上使用 CPython 3.11.14 和 PyTorch `2.11.0+cu130` 验证。[opt2 发布页](https://github.com/quzhichen479-gif/flash_attn_windows/releases/tag/v2.7.3-win-sm120-opt2)
+**opt4** 是面向 Windows x64 和 NVIDIA `sm_120` 的原生 FlashAttention 2.7.3 构建。在 RTX 5070 Ti 上，预留 65,536 个 token、头维度为 60 的两种单 token 追加解码相对 opt2 达到 322.10× 和 242.47×。同一 CUDA 上下文中的 YOLOv13n 整模型配对加速为 1.11×。[opt4 发布页](https://github.com/quzhichen479-gif/flash_attn_windows/releases/tag/v2.7.3-win-sm120-opt4) · [逐轮解码结果](./benchmarks/results/rtx5070ti-opt4-decode.json)
 
-## 安装 opt2
+## 安装 opt4
 
 | wheel | 注意力头维度 | 下载 | SHA-256 |
 | --- | --- | --- | --- |
-| 完整版，112.6 MiB | `1–256` | [sm120.opt2](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.opt2-cp311-cp311-win_amd64.whl) | `6141e447e9c62962a4220da3caa7eed00c5f55ad4c743fd25d60549fba0d5524` |
-| YOLOv13 轻量版，13.3 MiB | `1–32` | [sm120.yolo32opt2](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.yolo32opt2-cp311-cp311-win_amd64.whl) | `d56564ccd9c691d7baa9b01e14548c3716ce73bf18165507fea35b4c91d434d5` |
+| 完整版，112.7 MiB | `1–256` | [sm120.opt4](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt4/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.opt4-cp311-cp311-win_amd64.whl) | `4a1c3ebb1fadf04bf7d44d6fdb2d8de36f1c2ceeaba927b935dd6817d44b70fd` |
+| YOLOv13 轻量版，13.4 MiB | `1–32` | [sm120.yolo32opt4](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt4/flash_attn-2.7.3%2Bcu130.torch2.11.sm120.yolo32opt4-cp311-cp311-win_amd64.whl) | `4c7438816a4ba13e1b3f3a00ea18830f25767c5b10c068c19a66b44d2ddca6ba` |
 
-两种 wheel 均包含 `sm_120` 原生设备代码和 `compute_120` PTX，支持 FP16 和 BF16。RTX 5070 Ti 上，头维度大于 192 的反向计算要求 `dropout_p=0`。在已经安装匹配 PyTorch 的环境中，从下载目录运行以下命令。选择轻量版时换成对应文件名。[校验和清单](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt2/SHA256SUMS.txt)
+两种 wheel 均用于 CPython 3.11 和 PyTorch `2.11.0+cu130`，包含 `sm_120` 原生设备代码和 `compute_120` PTX，支持 FP16 和 BF16。RTX 5070 Ti 上，头维度大于 192 的反向计算要求 `dropout_p=0`。在已经安装匹配 PyTorch 的环境中，从下载目录运行以下命令。选择轻量版时换成对应文件名。[校验和清单](https://github.com/quzhichen479-gif/flash_attn_windows/releases/download/v2.7.3-win-sm120-opt4/SHA256SUMS.txt)
 
 ```powershell
-python -m pip install --no-deps ".\flash_attn-2.7.3+cu130.torch2.11.sm120.opt2-cp311-cp311-win_amd64.whl"
+python -m pip install --no-deps ".\flash_attn-2.7.3+cu130.torch2.11.sm120.opt4-cp311-cp311-win_amd64.whl"
 python -c "import torch, flash_attn_2_cuda as ext; print(torch.__version__, torch.cuda.get_device_name(), ext.__file__)"
 ```
 
-## 修复与优化
+## opt2 的修复与优化
 
 - 修正单 token 批量 GQA 推理的批次步长。变长 GQA 允许同一批次中出现零长度查询。
 - 修正 `torch.compile` 下 Q、K、V 复用同一张量时遗漏梯度，以及无 dropout 时 RNG 元数据与实际输出形状不一致的问题。Dropout 反向使用前向保存的 RNG 状态。
@@ -25,7 +25,7 @@ python -c "import torch, flash_attn_2_cuda as ext; print(torch.__version__, torc
 
 完整版通过 26 项回归检查，轻量版通过 20 项。测试覆盖各发布维度的反向计算、FP32 参考对照、混有空行的 GQA、掩码与 ALiBi、共享输入的编译态梯度等。宽偏移修复通过源码核对与常规尺寸回归验证，大显存极限尺寸尚未实测。[回归用例](./tests/test_opt2.py)
 
-## 实测性能
+## opt1 与 opt2 的实测对照
 
 对照双方为**已发布的优化版 opt1**和 opt2 完整版。下表来自同一块 RTX 5070 Ti 上的 15 轮交替配对测量。每次切换进程后先预热，计时使用相同的块长度。倍数是每一对的 `opt1 耗时 / opt2 耗时` 的中位数，大于 1 表示 opt2 更快。四分位区间反映轮间波动。GPU 在测量时也有其他负载。
 
@@ -45,13 +45,29 @@ python -c "import torch, flash_attn_2_cuda as ext; print(torch.__version__, torc
 
 CUDA Graph 两行用 CUDA Event 计量捕获后的 GPU 运算。其余行计量同步墙钟时间。YOLOv13n 使用同一权重、同一张预先读入的 `bus.jpg`、方形 `640×640` 输入、FP16 和 batch 1，包含预处理、模型前向和后处理。两版的 6 个检测框、类别及置信度完全一致。整模型配对结果为 **0.98×**，本次数据未显示稳定的整模型加速，也未达到相对 opt1 的 100× 目标。[正式逐轮样本](./benchmarks/results/rtx5070ti-opt2.json) · [短计时块试测](./benchmarks/results/rtx5070ti-opt2-short.json)
 
-## 从源码构建 opt3 候选版
+## opt4 相对 opt2 的解码性能
 
-本分支在 opt2 上增加了 KV-cache 解码修复。整数缓存长度按查询批次解释，支持缓存行重排和分页。单 token GQA 追加按新 KV 的长度校验容量。只取输出时省去最终的 FP32 LSE 张量，减少 `4 × batch × 查询头数 × 查询长度` 字节的输出空间。多个 split 仍保留归并所需的中间结果。只读稠密缓存使用统一整数长度时，直接读取有效前缀，也省去一次设备长度向量分配和填充。上方实测表对应已发布的 opt2。[opt3 增量补丁](./flash-attn-sm120-opt2-to-opt3.patch) · [数值回归](./tests/test_opt3.py)
+在 RTX 5070 Ti 上，每行预留 65,536 个 token 的稠密 KV-cache 使用 FP16、batch 8、16 个查询头和 4 个 KV 头。每次调用为每行追加一个 token。滑窗用例的各行起始长度在 63,480 至 65,279 之间。两个完整版 wheel 交替测量 15 轮，每个计时块连续调用 32 次后同步 GPU。耗时列为单次摊销墙钟时间的中位数，加速列为逐轮耗时比的中位数。[逐轮样本、环境与 wheel 校验值](./benchmarks/results/rtx5070ti-opt4-decode.json)
+
+| 追加解码场景 | opt2 | opt4 | 配对加速 | 四分位区间 |
+| --- | ---: | ---: | ---: | ---: |
+| 头维度 60，起始有效长度 128，完整注意力 | 4,883.42 µs | 16.80 µs | 322.10× | 275.02–339.28× |
+| 头维度 60，GPU 逐行长度，128-token 滑窗 | 4,876.04 µs | 19.22 µs | 242.47× | 186.61–362.56× |
+| 头维度 64，同一滑窗和逐行长度 | 24.48 µs | 24.79 µs | 0.97× | 0.87–1.12× |
+
+opt2 为未按 8 对齐的头维度补齐数据，再把追加结果从临时张量复制回整块缓存。opt4 对单查询、只取输出、头维度不超过 128 的短解码使用一个 CUDA 内核计算 FP32 点积和 softmax，并直接写入新 token。该路径要求能从统一长度、物理容量或显式窗口确定至多 256 个可见键。请求 LSE、旋转位置编码、ALiBi 或显式多路 split 时使用通用注意力路径。其他未对齐的稠密解码也可按有效行与滑窗范围搬运缓存。基准轮换四组 Q/K/V 和追加位置，核对每次写入及 FP32 参考输出。两个头维度 60 用例的最大绝对误差为 0.000302，新写入的 K/V 逐元素一致。[源码改动](./flash-attn-sm120-opt3-to-opt4.patch) · [数值回归](./tests/test_opt3.py)
+
+YOLOv13n 使用稠密注意力。P5 的 batch 1、400 token、4 头输入采用 32 行 × 256 列分块。同一 CUDA 上下文的 30 轮配对中，P5 的 GPU 时间由 5.77 µs 变为 5.64 µs，配对加速 1.02×。同一权重、同一张 `bus.jpg` 的完整 `predict` 由 25.58 ms 变为 23.64 ms，配对加速 1.11×，四分位区间 0.88–1.41×。原有双进程基准的 15 轮整模型配对为 1.47×。两轮对照中，6 个检测框的位置、类别与置信度均逐元素一致。[同一上下文的原始结果](./benchmarks/results/rtx5070ti-opt4-shared-yolo.json) · [原有基准的完整结果](./benchmarks/results/rtx5070ti-opt4-standard.json)
+
+完整版通过 61 项 GPU 回归，轻量版通过 55 项，离线构建测试通过 28 项。轻量版支持头维度 1–32。完整版本地构建重新编译了主机绑定、P5 内核与缓存内核，复用经 SHA-256 核对且编译参数一致的 84 个 CUDA 对象文件。轻量版通过下方标准入口全量编译。
+
+## 从源码构建 opt4
+
+opt4 包含 opt3 的 KV-cache 解码修复。整数缓存长度按查询批次解释，支持缓存行重排和分页。单 token GQA 追加按新 KV 的长度校验容量。只取输出时省去最终的 FP32 LSE 张量，减少 `4 × batch × 查询头数 × 查询长度` 字节的输出空间。多个 split 仍保留归并所需的中间结果。只读稠密缓存使用统一整数长度时可直接读取有效前缀，省去一次设备长度向量分配和填充。[opt3 增量补丁](./flash-attn-sm120-opt2-to-opt3.patch) · [数值回归](./tests/test_opt3.py)
 
 构建环境为 Windows x64、CPython 3.11、PyTorch `2.11.0+cu130`、VS 2022 x64 C++ Build Tools（MSVC 19.44+）、匹配的 CUDA 13.x Toolkit、Ninja、setuptools、wheel 和 packaging。默认目标是 `sm_120`，参考工具链为 CUDA 13.3。工具链预检会编译一个小内核，无需 GPU。
 
-脚本固定 FlashAttention 提交 `89c5a7dd4e6a8644575bd0c04a286f48c42763ec` 和 CUTLASS 提交 `c506e16788cb08416a4a57e11a9067beeee29420`，依次校验并应用三份补丁。默认目录缺失时会克隆源码。显式传入的目录须已初始化 CUTLASS，处于固定提交的原始状态或某个完整补丁阶段。已暂存的修改、部分补丁和额外的非忽略文件会触发报错。实际构建在新的临时检出中进行，旧构建缓存不会混入 wheel。[构建入口](./build_win_sm120.ps1) · [补丁校验值](./build_win_sm120.py)
+脚本固定 FlashAttention 提交 `89c5a7dd4e6a8644575bd0c04a286f48c42763ec` 和 CUTLASS 提交 `c506e16788cb08416a4a57e11a9067beeee29420`，依次校验并应用六份补丁，包含右侧滑窗边界修正、P5 小分块和 opt4 解码优化。默认目录缺失时会克隆源码。显式传入的目录须已初始化 CUTLASS，处于固定提交的原始状态或某个完整补丁阶段。已暂存的修改、部分补丁和额外的非忽略文件会触发报错。构建脚本在新的临时检出中编译。[构建入口](./build_win_sm120.ps1) · [补丁校验值](./build_win_sm120.py) · [滑窗与缓存形状修复](./flash-attn-sm120-opt3-window-fix.patch)
 
 ```powershell
 # 仅验证源码与补丁，也可传入 -SourceDir 指向已有检出
@@ -62,15 +78,18 @@ CUDA Graph 两行用 CUDA Event 计量捕获后的 GPU 运算。其余行计量�
 .\build_win_sm120.ps1 -PythonExe python -MaxJobs 3
 .\build_win_sm120.ps1 -PythonExe python -HeadDims 32 -OutputDir 'D:\wheels' -MaxJobs 3
 
-# 离线构建测试。安装候选 wheel 后，在目标 GPU 上运行两代数值回归
+# 离线构建测试。安装候选 wheel 后，在目标 GPU 上运行数值回归
 python -m unittest discover -s tests -p test_build_win_sm120.py -v
 python -m pytest -q tests/test_opt2.py tests/test_opt3.py
 
 # 同卡、相同环境下比较已发布的 opt2 与本次构建
 python benchmarks/compare_wheels.py --baseline $opt2Wheel --candidate $candidateWheel --rounds 15 --output results.json
+
+# 另测 64K 缓存的单 token 追加，包括头维度 64 的对照
+python benchmarks/compare_wheels.py --baseline $opt2Wheel --candidate $candidateWheel --cases append_uniform_d60_64k append_window_d60_64k append_window_d64_64k --rounds 15 --output decode.json
 ```
 
-默认输出位于本仓库的 `dist/sm120-*/`。每次构建写入独立目录，包含经校验的 wheel 和记录工具链、补丁及 wheel SHA-256 的 `build-manifest.json`。完整版和轻量版默认标识分别为 `sm120.opt3`、`sm120.yolo32opt3`，`-NoPtx` 时追加 `.noptx`。配对基准包含统一有效长度解码和强制四路 split 解码，可加 `--yolov13` 指向含权重及测试图像的本地 YOLOv13 检出。[测量脚本](./benchmarks/compare_wheels.py)
+默认输出位于本仓库的 `dist/sm120-*/`。每次构建写入独立目录，包含经校验的 wheel 和记录工具链、补丁及 wheel SHA-256 的 `build-manifest.json`。完整版和轻量版默认标识分别为 `sm120.opt4`、`sm120.yolo32opt4`，`-NoPtx` 时追加 `.noptx`。配对基准包含统一有效长度解码和强制四路 split 解码，可加 `--yolov13` 指向含权重及测试图像的本地 YOLOv13 检出。[测量脚本](./benchmarks/compare_wheels.py)
 
 <details>
 <summary>历史版本 opt1 的构建、下载与性能记录</summary>

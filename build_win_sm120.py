@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from enum import Enum
 import zipfile
@@ -32,6 +33,9 @@ PATCHES = (
     ("flash-attn-v2.7.3-win-sm120-opt.patch", "4d088dfb7f720315230a0cfd5356c7abbe7654653ac3cf964d379354a837aac5"),
     ("flash-attn-sm120-opt1-to-opt2.patch", "665d3c6dbeca100ec27b983a9b7e98d90c38dccc97a83868117943dbab41ca2e"),
     ("flash-attn-sm120-opt2-to-opt3.patch", "3d677538f3babdd9c9850c3a1cc6c68e2dee2bb3a720e017801db30bee3948c4"),
+    ("flash-attn-sm120-opt3-window-fix.patch", "eaf2ac52e09725d8fede374be609593cd239b1c168532552090594f1a07c8800"),
+    ("flash-attn-sm120-opt3-p5.patch", "77b27569c8361780b6021b66d6b1be9583f2aae6d2ec959c79d3dd67dac93bef"),
+    ("flash-attn-sm120-opt3-to-opt4.patch", "1cbed6269703a1ed1bf3b813d225d66f7dcc4f70cdc2719e7e29b81eca111625"),
 )
 ALL_DIMS = (32, 64, 96, 128, 160, 192, 256)
 TORCH_VERSION = "2.11.0+cu130"
@@ -280,11 +284,11 @@ def parse_options(args):
         raise BuildError("MaxJobs and NvccThreads must be between 1 and 128")
     prefix = "cu130.torch2.11.sm" + ".".join(map(str, archs)) + "."
     if dims == ALL_DIMS:
-        flavor = "opt3"
+        flavor = "opt4"
     elif dims == (32,):
-        flavor = "yolo32opt3"
+        flavor = "yolo32opt4"
     else:
-        flavor = "hdim" + ".".join(map(str, dims)) + ".opt3"
+        flavor = "hdim" + ".".join(map(str, dims)) + ".opt4"
     default = prefix + flavor + (".noptx" if args.no_ptx else "")
     local = args.local_version or default
     if not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)*", local):
@@ -438,7 +442,10 @@ def build(args, dims, archs, torch_archs, local, source, stage, source_prefix, t
                     wheel=wheels[0].name, wheel_sha256=sha256(wheels[0]))
     output_root = Path(args.output_dir).expanduser().resolve() if args.output_dir else ROOT / "dist"
     output_root.mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix="sm120-", dir=output_root))
+    # The wheel is a published artifact. Inherit the chosen output directory's
+    # access rules so a different Windows account can consume a builder's work.
+    output = output_root / ("sm120-" + uuid.uuid4().hex)
+    output.mkdir()
     try:
         shutil.copy2(wheels[0], output / wheels[0].name)
         if sha256(output / wheels[0].name) != manifest["wheel_sha256"]:

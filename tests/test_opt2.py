@@ -133,7 +133,7 @@ def test_ragged_gqa_backward_with_empty_row():
         close(a, b)
 
 
-@pytest.mark.parametrize("batch,tokens", [(1, 128), (1, 384), (8, 400)])
+@pytest.mark.parametrize("batch,tokens", [(1, 128), (1, 384), (1, 400), (8, 400)])
 def test_specialized_vision_tiles(batch, tokens):
     q, k, v = [torch.randn(batch, tokens, 4, 32, device="cuda", dtype=torch.float16) for _ in range(3)]
     close(flash_attn_func(q, k, v), reference(q, k, v))

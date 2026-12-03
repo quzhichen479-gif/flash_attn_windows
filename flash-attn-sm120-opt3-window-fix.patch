@@ -1,0 +1,86 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 9cd633c4d604b889cf4e59349c39d76d8bd9f94c..0450a51eda825e776cba0c96884c41046a8e8200 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -136,7 +136,9 @@ void set_params_fprop(Flash_fwd_params &params,
+     params.is_causal = window_size_left < 0 && window_size_right == 0;
+ 
+     if (window_size_left < 0 && window_size_right >= 0) { window_size_left = seqlen_k; }
+-    if (window_size_left >= 0 && window_size_right < 0) { window_size_right = seqlen_k; }
++    // With bottom-right alignment the furthest key to the right of a query
++    // is Q - 1 positions away, including when the KV prefix is shorter than Q.
++    if (window_size_left >= 0 && window_size_right < 0) { window_size_right = seqlen_q; }
+     params.window_size_left = window_size_left;
+     params.window_size_right = window_size_right;
+ 
+@@ -400,7 +402,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+ 
+     if (window_size_left >= seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= seqlen_q) { window_size_right = -1; }
+ 
+     // causal=true is the same as causal=false in this case
+     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
+@@ -577,7 +579,7 @@ mha_fwd_inference(const at::Tensor &q_in,
+     const int head_size = q.size(3);
+ 
+     if (window_size_left >= seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= seqlen_q) { window_size_right = -1; }
+     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
+     if (is_causal) { window_size_right = 0; }
+ 
+@@ -764,7 +766,7 @@ auto mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q
+     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
+ 
+     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= max_seqlen_q) { window_size_right = -1; }
+ 
+     CHECK_SHAPE(q, total_q, num_heads, head_size);
+     if (!paged_KV) {
+@@ -1016,7 +1018,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+ 
+     if (window_size_left >= seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= seqlen_q) { window_size_right = -1; }
+ 
+     CHECK_SHAPE(q, batch_size, seqlen_q, num_heads, head_size);
+     CHECK_SHAPE(k, batch_size, seqlen_k, num_heads_k, head_size);
+@@ -1224,7 +1226,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
+ 
+     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= max_seqlen_q) { window_size_right = -1; }
+ 
+     CHECK_SHAPE(q, total_q, num_heads, head_size);
+     CHECK_SHAPE(k, total_k, num_heads_k, head_size);
+@@ -1453,7 +1455,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     }
+ 
+     if (window_size_left >= seqlen_k) { window_size_left = -1; }
+-    if (window_size_right >= seqlen_k) { window_size_right = -1; }
++    if (window_size_right >= query_length) { window_size_right = -1; }
+ 
+     CHECK_SHAPE(q, batch_size, seqlen_q, num_heads, head_size_og);
+     if (!paged_KV) {
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index 6f7d25e393c0a7fef67c1aedba15693775861860..a7151a1bbfaa71cbf25ddd0c646e292fdf1ded4c 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -1703,8 +1703,10 @@ def flash_attn_with_kvcache(
+             # A uniform, read-only dense cache is a pair of strided views. This
+             # also makes split selection and head padding use the active length.
+             if cache_seqlens < capacity:
+-                k_cache = k_cache[:, :cache_seqlens]
+-                v_cache = v_cache[:, :cache_seqlens]
++                if k_cache.shape != v_cache.shape:
++                    raise RuntimeError("vcache must have the same shape as kcache")
++                k_cache = k_cache.narrow(1, 0, cache_seqlens)
++                v_cache = v_cache.narrow(1, 0, cache_seqlens)
+             cache_seqlens = None
+         else:
+             cache_seqlens = torch.full(

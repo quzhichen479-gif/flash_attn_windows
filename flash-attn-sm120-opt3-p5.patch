@@ -1,0 +1,15 @@
+diff --git a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+index f78d09a8b60402e2e543323a79ee9c514d420a16..2e25cbced90c3af902daf519eed0f3e3481842b3 100644
+--- a/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
++++ b/csrc/flash_attn/src/flash_fwd_sm120_vision.cu
+@@ -20,8 +20,8 @@ bool try_sm120_vision_fwd(const Flash_fwd_params& params, cudaStream_t stream) {
+         run_vision_tile<128, true>(params, stream);
+         return true;
+     }
+-    // YOLOv13 at 640px: 32-row tiles reduce work on the last tile in batch inference.
+-    if (tokens == 400 && (groups == 32 || groups == 64)) {
++    // The batch-one four-head P5 shape also benefits from more query tiles.
++    if (tokens == 400 && ((params.b == 1 && params.h == 4) || groups == 32 || groups == 64)) {
+         run_vision_tile<64, false>(params, stream);
+         return true;
+     }
