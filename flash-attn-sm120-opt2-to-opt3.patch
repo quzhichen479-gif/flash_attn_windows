@@ -1,0 +1,333 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 1538be20fb4a3f6ee4d8298cbd777ed8ffa6f465..9cd633c4d604b889cf4e59349c39d76d8bd9f94c 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -1360,7 +1360,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     return { dq, dk, dv, softmax_d };
+ }
+ 
+-std::vector<at::Tensor>
++template<bool ReturnLSE>
++auto
+ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_heads x head_size
+                 const at::Tensor &kcache,            // batch_size_c x seqlen_k x num_heads_k x head_size or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
+                 const at::Tensor &vcache,            // batch_size_c x seqlen_k x num_heads_k x head_size or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
+@@ -1418,7 +1419,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     const auto sizes = q.sizes();
+ 
+     const int batch_size = sizes[0];
+-    int seqlen_q = sizes[1];
++    const int query_length = sizes[1];
++    int seqlen_q = query_length;
+     int num_heads = sizes[2];
+     const int head_size_og = sizes[3];
+ 
+@@ -1431,6 +1433,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
+     TORCH_CHECK(cache_batch_idx_.has_value() || batch_size_c >= batch_size, "KV cache has too few batch rows for q");
+     TORCH_CHECK(k_.has_value() == v_.has_value(), "New key and value must be supplied together");
++    TORCH_CHECK(rotary_cos_.has_value() == rotary_sin_.has_value(), "Rotary cos and sin must be supplied together");
+     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+     TORCH_CHECK(head_size_og > 0 && head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
+     TORCH_CHECK(num_heads > 0 && num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+@@ -1497,7 +1500,10 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+ 
+     auto opts = q.options();
+ 
+-    auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
++    at::Tensor softmax_lse;
++    if constexpr (ReturnLSE) {
++        softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
++    }
+ 
+     Flash_fwd_params params;
+     set_params_fprop(params,
+@@ -1511,7 +1517,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+                      /*cu_seqlens_k_d=*/nullptr,
+                      /*seqused_k=*/nullptr,
+                      /*p_ptr=*/nullptr,
+-                     softmax_lse.data_ptr(),
++                     ReturnLSE ? softmax_lse.data_ptr() : nullptr,
+                      /*p_dropout=*/0.f,
+                      softmax_scale,
+                      window_size_left,
+@@ -1522,7 +1528,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     at::Tensor k, v, k_padded, v_padded;
+     if (k_.has_value()) {
+         TORCH_CHECK(seqlens_k_.has_value(), "If key is supplied, seqlens_k must also be passed in");
+-        TORCH_CHECK(seqlen_q <= seqlen_k, "If key is supplied, it must have seqlen <= the seqlen of the KV cache");
++        TORCH_CHECK(query_length <= seqlen_k, "Query length exceeds cache capacity during append");
+         k = k_.value();
+         v = v_.value();
+         TORCH_CHECK(k.dtype() == q_dtype, "Key must have the same dtype as query");
+@@ -1530,7 +1536,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         CHECK_DEVICE(k); CHECK_DEVICE(v);
+         TORCH_CHECK(k.stride(-1) == 1, "Key tensor must have contiguous last dimension");
+         TORCH_CHECK(v.stride(-1) == 1, "Value tensor must have contiguous last dimension");
+-        int seqlen_knew = k.size(1);
++        const int seqlen_knew = k.size(1);
++        TORCH_CHECK(seqlen_knew <= seqlen_k, "New KV length exceeds cache capacity");
+         CHECK_SHAPE(k, batch_size, seqlen_knew, num_heads_k, head_size_og);
+         CHECK_SHAPE(v, batch_size, seqlen_knew, num_heads_k, head_size_og);
+         if (head_size_og % 8 != 0) {
+@@ -1576,7 +1583,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         auto rotary_cos = rotary_cos_.value();
+         CHECK_DEVICE(rotary_cos);
+         params.rotary_dim = rotary_cos.size(1) * 2;
+-        TORCH_CHECK(params.rotary_dim <= head_size, "rotary_dim must be <= headdim");
++        TORCH_CHECK(params.rotary_dim <= head_size_og, "rotary_dim must be <= headdim");
+         TORCH_CHECK(params.rotary_dim % 16 == 0, "Only rotary dimensions divisible by 16 are currently supported");
+         const int seqlen_ro = rotary_cos.size(0);
+         TORCH_CHECK(seqlen_ro >= seqlen_k, "cos/sin seqlen must be at least the seqlen of KV cache");
+@@ -1584,7 +1591,6 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         CHECK_CONTIGUOUS(rotary_cos);
+         TORCH_CHECK(rotary_cos.scalar_type() == q_dtype, "rotary_cos must have the same dtype as query");
+ 
+-        TORCH_CHECK(rotary_sin_.has_value(), "If rotary cos is provided, rotary sin must also be provided");
+         auto rotary_sin = rotary_sin_.value();
+         CHECK_DEVICE(rotary_sin);
+         CHECK_SHAPE(rotary_sin, seqlen_ro, params.rotary_dim / 2);
+@@ -1601,6 +1607,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         auto cache_batch_idx = cache_batch_idx_.value();
+         CHECK_DEVICE(cache_batch_idx);
+         CHECK_CONTIGUOUS(cache_batch_idx);
++        CHECK_SHAPE(cache_batch_idx, batch_size);
+         TORCH_CHECK(cache_batch_idx.scalar_type() == torch::kInt32, "cache_batch_idx must have dtype int32");
+         params.cache_batch_idx = reinterpret_cast<int *>(cache_batch_idx.data_ptr());
+     }
+@@ -1629,7 +1636,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+         run_mha_fwd(params, stream, /*force_split_kernel=*/k_.has_value() || cache_batch_idx_.has_value() || paged_KV);
+     } else {
+         out.zero_();
+-        softmax_lse.fill_(std::numeric_limits<float>::infinity());
++        if constexpr (ReturnLSE) { softmax_lse.fill_(std::numeric_limits<float>::infinity()); }
+     }
+ 
+     if (head_size_og % 8 != 0) {
+@@ -1645,9 +1652,13 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+ 
+     if (seqlenq_ngroups_swapped) {
+         out = out.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size_og});
+-        softmax_lse = softmax_lse.reshape({batch_size, num_heads_k * seqlen_q, 1});
++        if constexpr (ReturnLSE) { softmax_lse = softmax_lse.reshape({batch_size, num_heads_k * seqlen_q, 1}); }
++    }
++    if constexpr (ReturnLSE) {
++        return std::vector<at::Tensor>{out, softmax_lse};
++    } else {
++        return out;
+     }
+-    return {out, softmax_lse};
+ }
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+@@ -1660,5 +1671,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.def("varlen_fwd_inference", &mha_varlen_fwd<true>, "Output-only inference (variable length)");
+     m.def("bwd", &mha_bwd, "Backward pass");
+     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+-    m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
++    m.def("fwd_kvcache", &mha_fwd_kvcache<true>, "Forward pass, with KV-cache");
++    m.def("fwd_kvcache_inference", &mha_fwd_kvcache<false>, "Output-only forward pass, with KV-cache");
+ }
+diff --git a/csrc/flash_attn/src/flash_fwd_kernel.h b/csrc/flash_attn/src/flash_fwd_kernel.h
+index 4b4e9930648c32d22e18de3bb2a77428ea5f38e8..9a5754aadf1d57633bfd235d3bd18c99623a1fbf 100644
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -103,8 +103,6 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+         Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                               make_coord(m_block, 0));  // (kBlockM, kHeadDim)
+ 
+-        Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+-
+         typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
+         auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
+         Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
+@@ -124,6 +122,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+             gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
+         );
+         if (params.softmax_lse_ptr != nullptr) {
++            Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+             #pragma unroll
+             for (int m = 0; m < size<1>(tOgO); ++m) {
+                 const int row = get<0>(tOcO(0, m, 0));
+@@ -458,7 +457,6 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+                             make_stride(params.o_row_stride, params.o_head_stride, _1{}));
+     Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                            make_coord(m_block, 0));  // (kBlockM, kHeadDim)
+-    Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+ 
+     typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
+     auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
+@@ -477,6 +475,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+     Tensor taccOcO_row = logical_divide(taccOcO, Shape<_2>{})(make_coord(0, _), _, 0);
+     CUTE_STATIC_ASSERT_V(size(lse) == size(taccOcO_row));                     // MMA_M
+     if (params.softmax_lse_ptr != nullptr && get<1>(taccOcO_row(0)) == 0) {
++        Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+         #pragma unroll
+         for (int mi = 0; mi < size(lse); ++mi) {
+             const int row = get<0>(taccOcO_row(mi));
+@@ -501,6 +500,21 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
++// Intermediate split results use (split, batch, head, row). The final LSE
++// uses the same dense, packed or swapped-head layout as the single-pass kernel.
++template<bool Split, typename ElementAccum, typename Params, int kBlockM, bool Is_even_MN>
++__forceinline__ __device__ auto get_split_lse_tile(const Params &params, int bidb, int bidh, int m_block,
++                                                  int n_split_idx, const BlockInfo<!Is_even_MN> &binfo) {
++    if constexpr (Split) {
++        const int64_t offset = ((int64_t(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q
++                               + int64_t(m_block) * kBlockM;
++        auto ptr = static_cast<ElementAccum *>(params.softmax_lseaccum_ptr) + offset;
++        return make_tensor(make_gmem_ptr(ptr), Shape<Int<kBlockM>>{}, Stride<_1>{});
++    } else {
++        return get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
++    }
++}
++
+ template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, typename Params>
+ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, const int bidb, const int bidh, const int m_block, const int n_split_idx, const int num_n_splits) {
+ 
+@@ -548,12 +562,9 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+             + m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
+         const index_t row_offset_oaccum = (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q
+             + m_block * kBlockM) * params.d_rounded;
+-        const index_t row_offset_lseaccum = ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
+         Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementO *>(Split ? params.oaccum_ptr : params.o_ptr) + (Split ? row_offset_oaccum : row_offset_o)),
+                                       Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                                      make_stride(Split ? kHeadDim : params.o_row_stride, _1{}));
+-        Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(Split ? params.softmax_lseaccum_ptr : params.softmax_lse_ptr) + row_offset_lseaccum),
+-                                      Shape<Int<kBlockM>>{}, Stride<_1>{});
+ 
+         GmemTiledCopyO gmem_tiled_copy_Oaccum;
+         auto gmem_thr_copy_Oaccum = gmem_tiled_copy_Oaccum.get_thread_slice(tidx);
+@@ -574,6 +585,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+             gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
+         );
+         if (Split || params.softmax_lse_ptr != nullptr) {
++            Tensor gLSEaccum = get_split_lse_tile<Split, ElementAccum, Params, kBlockM, Is_even_MN>(
++                params, bidb, bidh, m_block, n_split_idx, binfo);
+             #pragma unroll
+             for (int m = 0; m < size<1>(tOgOaccum); ++m) {
+                 const int row = get<0>(tOcO(0, m, 0));
+@@ -1028,15 +1041,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+         + m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
+     const index_t row_offset_oaccum = (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q
+                                          + m_block * kBlockM) * params.d_rounded;
+-    const index_t row_offset_lseaccum = (Split || !params.unpadded_lse ?
+-            ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q : bidh * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb)
+-        ) + m_block * kBlockM;
+ 
+     Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementO *>(Split ? params.oaccum_ptr : params.o_ptr) + (Split ? row_offset_oaccum : row_offset_o)),
+                                  Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                                  make_stride(Split ? kHeadDim : params.o_row_stride, _1{}));
+-    Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(Split ? params.softmax_lseaccum_ptr : params.softmax_lse_ptr) + row_offset_lseaccum),
+-                                   Shape<Int<kBlockM>>{}, Stride<_1>{});
+     // if (tidx == 0) { printf("row_offset_o = %d, bidh = %d, gOaccum = %p\n", row_offset_o, bidh, gOaccum.data()); }
+ 
+     GmemTiledCopyO gmem_tiled_copy_Oaccum;
+@@ -1056,6 +1064,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
+     Tensor taccOcO_row = logical_divide(taccOcO, Shape<_2>{})(make_coord(0, _), _, 0);
+     CUTE_STATIC_ASSERT_V(size(lse) == size(taccOcO_row));                     // MMA_M
+     if ((Split || params.softmax_lse_ptr != nullptr) && get<1>(taccOcO_row(0)) == 0) {
++        Tensor gLSEaccum = get_split_lse_tile<Split, ElementAccum, Params, kBlockM, Is_even_MN>(
++            params, bidb, bidh, m_block, n_split_idx, binfo);
+         #pragma unroll
+         for (int mi = 0; mi < size(lse); ++mi) {
+             const int row = get<0>(taccOcO_row(mi));
+@@ -1143,20 +1153,6 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
+                                    Shape<Int<kMaxSplits>, Int<kBlockM>>{},
+                                    make_stride(lse_size, _1{}));
+ 
+-    // LSE format is different depending on params.unpadded_lse and params.seqlenq_ngroups_swapped, see comment in get_lse_tile.
+-    // This tensor's layout maps row_offset_lse to {bidb, bidh, q_offset}.
+-    Tensor gLSE = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr) + row_offset_lse),
+-                              Shape<Int<kBlockM>>{}, Stride<_1>{});
+-
+-    // This layout maps row_offset_lse to {bidh, q_offset, bidb} or {bidh, bidb, q_offset}.
+-    Layout flat_layout = make_layout(lse_size);
+-    Layout orig_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b));
+-    auto transposed_stride = params.seqlenq_ngroups_swapped ? make_stride(params.b, params.seqlen_q * params.b, 1) : make_stride(1, params.seqlen_q * params.b, params.seqlen_q);
+-    Layout remapped_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b), transposed_stride);
+-    Layout final_layout = cute::composition(remapped_layout, cute::composition(orig_layout, flat_layout));
+-
+-    Tensor gLSE_unpadded = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr)), final_layout);
+-
+     constexpr int kNLsePerThread = (kMaxSplits * kBlockM + kNThreads - 1) / kNThreads;
+ 
+     // Read the LSE values from gmem and store them in shared memory, then transpose them.
+@@ -1209,9 +1205,17 @@ inline __device__ void combine_attn_seqk_parallel(const Params &params) {
+         const index_t lse_offset = row_offset_lse + col_idx;
+         if (lse_offset < lse_size) {
+             if (params.unpadded_lse) {
++                // This layout maps row_offset_lse to {bidh, q_offset, bidb} or {bidh, bidb, q_offset}.
++                Layout flat_layout = make_layout(lse_size);
++                Layout orig_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b));
++                auto transposed_stride = params.seqlenq_ngroups_swapped ? make_stride(params.b, params.seqlen_q * params.b, 1) : make_stride(1, params.seqlen_q * params.b, params.seqlen_q);
++                Layout remapped_layout = make_layout(make_shape(params.seqlen_q, params.h, params.b), transposed_stride);
++                Layout final_layout = cute::composition(remapped_layout, cute::composition(orig_layout, flat_layout));
++
++                Tensor gLSE_unpadded = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr)), final_layout);
+                 gLSE_unpadded(lse_offset) = lse_logsum;
+             } else {
+-                gLSE(col_idx) = lse_logsum;
++                static_cast<ElementAccum *>(params.softmax_lse_ptr)[lse_offset] = lse_logsum;
+             }
+         }
+     }
+diff --git a/flash_attn/flash_attn_interface.py b/flash_attn/flash_attn_interface.py
+index a831412eabd47960b81de115e924a99f04980d6a..6f7d25e393c0a7fef67c1aedba15693775861860 100644
+--- a/flash_attn/flash_attn_interface.py
++++ b/flash_attn/flash_attn_interface.py
+@@ -55,6 +55,7 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
+ 
+ 
+ _HAS_PACKED_INFERENCE = hasattr(flash_attn_gpu, "fwd_qkvpacked_inference")
++_KV_CACHE_OUTPUT_ONLY = getattr(flash_attn_gpu, "fwd_kvcache_inference", None)
+ _HAS_VARLEN_INFERENCE = hasattr(flash_attn_gpu, "varlen_fwd_inference")
+ _HAS_FWD_INFERENCE = hasattr(flash_attn_gpu, "fwd_inference")
+ _torch_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+@@ -1692,14 +1693,30 @@ def flash_attn_with_kvcache(
+     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+     if softmax_scale is None:
+         softmax_scale = q.shape[-1] ** (-0.5)
+-    if cache_seqlens is not None and isinstance(cache_seqlens, int):
+-        cache_seqlens = torch.full(
+-            (k_cache.shape[0],), cache_seqlens, dtype=torch.int32, device=k_cache.device
+-        )
+-        cache_seqlens = maybe_contiguous(cache_seqlens)
++    if isinstance(cache_seqlens, int):
++        capacity = k_cache.shape[1] if block_table is None else block_table.shape[1] * k_cache.shape[1]
++        new_tokens = 0 if k is None else k.shape[1]
++        if cache_seqlens < 0 or cache_seqlens + new_tokens > capacity:
++            raise ValueError("cache_seqlens and appended KV must fit within cache capacity")
++        if (_KV_CACHE_OUTPUT_ONLY is not None and block_table is None
++                and k is None and v is None and cache_leftpad is None):
++            # A uniform, read-only dense cache is a pair of strided views. This
++            # also makes split selection and head padding use the active length.
++            if cache_seqlens < capacity:
++                k_cache = k_cache[:, :cache_seqlens]
++                v_cache = v_cache[:, :cache_seqlens]
++            cache_seqlens = None
++        else:
++            cache_seqlens = torch.full(
++                (q.shape[0],), cache_seqlens, dtype=torch.int32, device=q.device
++            )
++    cache_seqlens = maybe_contiguous(cache_seqlens)
++    cache_leftpad = maybe_contiguous(cache_leftpad)
+     cache_batch_idx = maybe_contiguous(cache_batch_idx)
+     block_table = maybe_contiguous(block_table)
+-    out, softmax_lse = flash_attn_gpu.fwd_kvcache(
++    output_only = not return_softmax_lse and _KV_CACHE_OUTPUT_ONLY is not None
++    forward = _KV_CACHE_OUTPUT_ONLY if output_only else flash_attn_gpu.fwd_kvcache
++    result = forward(
+         q,
+         k_cache,
+         v_cache,
+@@ -1721,4 +1738,7 @@ def flash_attn_with_kvcache(
+         rotary_interleaved,
+         num_splits,
+     )
++    if output_only:
++        return result
++    out, softmax_lse = result
+     return (out, softmax_lse) if return_softmax_lse else out

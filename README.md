@@ -45,23 +45,32 @@ python -c "import torch, flash_attn_2_cuda as ext; print(torch.__version__, torc
 
 CUDA Graph 两行用 CUDA Event 计量捕获后的 GPU 运算。其余行计量同步墙钟时间。YOLOv13n 使用同一权重、同一张预先读入的 `bus.jpg`、方形 `640×640` 输入、FP16 和 batch 1，包含预处理、模型前向和后处理。两版的 6 个检测框、类别及置信度完全一致。整模型配对结果为 **0.98×**，本次数据未显示稳定的整模型加速，也未达到相对 opt1 的 100× 目标。[正式逐轮样本](./benchmarks/results/rtx5070ti-opt2.json) · [短计时块试测](./benchmarks/results/rtx5070ti-opt2-short.json)
 
-## 从源码构建与复测
+## 从源码构建 opt3 候选版
 
-构建需要 Visual Studio 2022 x64 C++ Build Tools、CUDA Toolkit（实测 13.3）、目标 Python 环境、`ninja`、`wheel`、`setuptools` 和 `packaging`。脚本从固定的 FlashAttention 提交 `89c5a7dd` 和 CUTLASS 提交 `c506e167` 开始，依次应用 opt1 和 opt2 补丁。传入 `-SourceDir` 时也会核对版本和受补丁影响的文件内容。工作区有冲突时会指出文件并停止。[构建脚本](./build_win_sm120.ps1) · [上游源码](https://github.com/Dao-AILab/flash-attention/tree/89c5a7dd4e6a8644575bd0c04a286f48c42763ec) · [opt1 补丁](./flash-attn-v2.7.3-win-sm120-opt.patch) · [opt2 增量补丁](./flash-attn-sm120-opt1-to-opt2.patch)
+本分支在 opt2 上增加了 KV-cache 解码修复。整数缓存长度按查询批次解释，支持缓存行重排和分页。单 token GQA 追加按新 KV 的长度校验容量。只取输出时省去最终的 FP32 LSE 张量，减少 `4 × batch × 查询头数 × 查询长度` 字节的输出空间。多个 split 仍保留归并所需的中间结果。只读稠密缓存使用统一整数长度时，直接读取有效前缀，也省去一次设备长度向量分配和填充。上方实测表对应已发布的 opt2。[opt3 增量补丁](./flash-attn-sm120-opt2-to-opt3.patch) · [数值回归](./tests/test_opt3.py)
+
+构建环境为 Windows x64、CPython 3.11、PyTorch `2.11.0+cu130`、VS 2022 x64 C++ Build Tools（MSVC 19.44+）、匹配的 CUDA 13.x Toolkit、Ninja、setuptools、wheel 和 packaging。默认目标是 `sm_120`，参考工具链为 CUDA 13.3。工具链预检会编译一个小内核，无需 GPU。
+
+脚本固定 FlashAttention 提交 `89c5a7dd4e6a8644575bd0c04a286f48c42763ec` 和 CUTLASS 提交 `c506e16788cb08416a4a57e11a9067beeee29420`，依次校验并应用三份补丁。默认目录缺失时会克隆源码。显式传入的目录须已初始化 CUTLASS，处于固定提交的原始状态或某个完整补丁阶段。已暂存的修改、部分补丁和额外的非忽略文件会触发报错。实际构建在新的临时检出中进行，旧构建缓存不会混入 wheel。[构建入口](./build_win_sm120.ps1) · [补丁校验值](./build_win_sm120.py)
 
 ```powershell
-# 按需选择完整版或轻量版
+# 仅验证源码与补丁，也可传入 -SourceDir 指向已有检出
+.\build_win_sm120.ps1 -VerifyOnly
+.\build_win_sm120.ps1 -SourceDir 'D:\src\flash-attention' -PreflightOnly
+
+# 完整版或仅 head_dim <= 32 的轻量版
 .\build_win_sm120.ps1 -PythonExe python -MaxJobs 3
-.\build_win_sm120.ps1 -PythonExe python -HeadDims 32 -MaxJobs 3
+.\build_win_sm120.ps1 -PythonExe python -HeadDims 32 -OutputDir 'D:\wheels' -MaxJobs 3
 
-# 在已安装目标 wheel 的环境中运行回归测试
-python -m pytest -q tests/test_opt2.py
+# 离线构建测试。安装候选 wheel 后，在目标 GPU 上运行两代数值回归
+python -m unittest discover -s tests -p test_build_win_sm120.py -v
+python -m pytest -q tests/test_opt2.py tests/test_opt3.py
 
-# $oldWheel、$newWheel 和 $yolov13 指向本地的两个 wheel 和原版 YOLOv13 检出
-python benchmarks/compare_wheels.py --baseline $oldWheel --candidate $newWheel --yolov13 $yolov13 --rounds 15 --output results.json
+# 同卡、相同环境下比较已发布的 opt2 与本次构建
+python benchmarks/compare_wheels.py --baseline $opt2Wheel --candidate $candidateWheel --rounds 15 --output results.json
 ```
 
-比较脚本会隔离加载两个包，保存运行环境、权重与图像哈希、预测结果和逐轮耗时。[测量脚本](./benchmarks/compare_wheels.py)
+默认输出位于本仓库的 `dist/sm120-*/`。每次构建写入独立目录，包含经校验的 wheel 和记录工具链、补丁及 wheel SHA-256 的 `build-manifest.json`。完整版和轻量版默认标识分别为 `sm120.opt3`、`sm120.yolo32opt3`，`-NoPtx` 时追加 `.noptx`。配对基准包含统一有效长度解码和强制四路 split 解码，可加 `--yolov13` 指向含权重及测试图像的本地 YOLOv13 检出。[测量脚本](./benchmarks/compare_wheels.py)
 
 <details>
 <summary>历史版本 opt1 的构建、下载与性能记录</summary>

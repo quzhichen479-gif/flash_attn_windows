@@ -1,0 +1,2 @@
+# Unified diffs keep exact bytes, including the context marker on blank lines.
+*.patch -text whitespace=-blank-at-eol

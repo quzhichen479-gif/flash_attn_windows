@@ -17,7 +17,7 @@ def worker(package, yolov13):
     sys.path.insert(0, str(package))
     import torch
     from importlib.metadata import version
-    from flash_attn import flash_attn_func, flash_attn_qkvpacked_func, flash_attn_varlen_func
+    from flash_attn import flash_attn_func, flash_attn_qkvpacked_func, flash_attn_varlen_func, flash_attn_with_kvcache
 
     torch.set_num_threads(2)
     torch.manual_seed(120)
@@ -44,6 +44,12 @@ def worker(package, yolov13):
         "dense_1024": (lambda: flash_attn_func(*long), 128),
         "forward_backward_p4": (lambda: torch.autograd.grad(flash_attn_func(*training), training, dout), 64),
     }
+    decode_q = torch.randn(2, 1, 8, 32, **options)
+    cache_k, cache_v = (torch.randn(2, 1024, 2, 32, **options) for _ in range(2))
+    lengths = torch.tensor([513, 771], device=device, dtype=torch.int32)
+    cases["kvcache_uniform_129"] = (lambda: flash_attn_with_kvcache(decode_q, cache_k, cache_v, cache_seqlens=129), 512)
+    cases["kvcache_split4"] = (lambda: flash_attn_with_kvcache(
+        decode_q, cache_k, cache_v, cache_seqlens=lengths, num_splits=4), 256)
     graphs = {}
     ops_per_graph = 16
     with torch.inference_mode():

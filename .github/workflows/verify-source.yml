@@ -1,0 +1,32 @@
+name: Verify Windows source build
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-source.yml'
+      - '.gitattributes'
+      - '*.patch'
+      - 'build_win_sm120.*'
+      - 'tests/test_build_win_sm120.py'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Check source states and wheel validation
+        run: python -m unittest discover -s tests -p test_build_win_sm120.py -v
+      - name: Check Visual Studio x64 environment
+        run: |
+          python -c "import shutil, build_win_sm120 as b; e = b.windows_environment(); assert e['VSCMD_ARG_TGT_ARCH'].lower() == 'x64' and shutil.which('cl.exe', path=e['PATH'])"
+      - name: Apply the pinned patch chain via Windows PowerShell
+        shell: powershell
+        run: .\build_win_sm120.ps1 -VerifyOnly
