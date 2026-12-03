@@ -249,7 +249,9 @@ class SourceTests(unittest.TestCase):
     def test_overlapping_chain_with_new_file_and_deletion(self):
         # Step 2 introduces a file that a later patch edits. None of these files
         # are staged in the user checkout; the build stage tracks them privately.
-        self.apply()
+        # Generate all three fixture patches with identical LF normalization.
+        # Verification below still uses the checkout's effective Git settings.
+        cmd(self.source, "apply", str(self.patch))
         cmd(self.source, "add", "-u")
         write(self.source / "added.cu", "first kernel\n")
         cmd(self.source, "add", "--intent-to-add", "added.cu")
